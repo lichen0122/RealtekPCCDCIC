@@ -17,7 +17,7 @@ def test_write_manifest(tmp_path, monkeypatch):
 
     assert pub['version'] == 'v20260716.3'
     assert pub['zip_url'] == rel.NAS_ZIP_URL
-    assert pub['zip_url'].startswith('sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/DVUtility/')
+    assert pub['zip_url'].startswith('sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/DVUtility/')
     assert pub['size'] == len(zip_bytes)
     assert pub['sha256'] == hashlib.sha256(zip_bytes).hexdigest()
     assert pub['release_note'] == '測試備註'

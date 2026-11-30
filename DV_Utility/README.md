@@ -53,7 +53,7 @@ python release_dv_utility.py    # build 後自動 signtool sign + verify /pa
 python release_dv_utility.py --publish-nas
 ```
 
-把 `DV_Utility.zip` 上傳到 `sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/DVUtility/`,
+把 `DV_Utility.zip` 上傳到 `sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/DVUtility/`,
 再把 `publish_version.json` 加上 `nas_path`、以發佈者 Ed25519 金鑰簽章後上傳成同目錄的 `version.json`
 (需先 `python rtnas.py keygen` / `python rtnas.py login`)。zip 換過 (CTC 簽章重打包) 卻沒重算
 manifest 時拒絕上傳。
@@ -98,7 +98,7 @@ log 路徑 (`dv_updater.log`, 在 exe 同層) 與「開啟目前版本」。
 ## 工具放在公司 RT NAS (SFTP)
 
 工具的 version.json 網址 (setting.json) 或 `update_info[].url` 寫成
-`sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/<工具>/...` 時,DV_Utility 改用
+`sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/<工具>/...` 時,DV_Utility 改用
 `rtnas.py` 以**使用者自己的網域帳號**下載;`https://` 照舊。
 
 - 第一次開啟這類工具會跳出「登入公司 RT NAS」視窗,實際連線驗證通過才存;密碼以 Windows
@@ -121,7 +121,7 @@ venv\Scripts\python.exe setting_menu.py publish --no-nas # 只更新 GCS
 
 `publish` 驗證後上傳 GCS `DVUtility/menu.json` (`{"menu": {...}}`)、舊版用的 GCS
 `DVUtility/setting.json` (每項只留 GCS 網址字串; v20261123 以前只看得懂這種), 以及 NAS
-`/Audio/Temp_RT/lichen.liu/DVUtility/menu.json` (發佈者簽章 + nas_path, `rtnas.publish_release`)。
+`/DV_RT/DV_Utility/DVUtility/menu.json` (發佈者簽章 + nas_path, `rtnas.publish_release`)。
 
 DV_Utility 啟動時 (`setting_menu.load_menu`): GCS menu.json → 不通讀 NAS 那份並驗簽章 / 路徑 →
 都不通用上次成功讀到的 `~/PCDV/resource/setting.json` → (只在原始碼執行時) repo 內那份。
@@ -134,7 +134,7 @@ DV_Utility 啟動時 (`setting_menu.load_menu`): GCS menu.json → 不通讀 NAS
 ```json
 "Tool A": "https://storage.googleapis.com/.../a_version.json",
 "Tool B": {"gcs": "https://storage.googleapis.com/.../b_version.json",
-           "nas": "sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/B/b_version.json"}
+           "nas": "sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/B/b_version.json"}
 ```
 
 - 雙來源工具一律先讀 GCS 的 version.json; 讀不到 (連不上、逾時、HTTP 錯誤、內容壞) 才改讀 NAS 的

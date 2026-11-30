@@ -29,7 +29,7 @@ OUTPUT_NAME = 'DV_Utility'
 UPDATER_NAME = 'dv_updater'
 
 # 更新檢查/下載雙來源: 先 GCS (upload_to_gcs.py 上傳), 不通才讀公司 RT NAS 上的 zip 與已簽章 version.json。
-NAS_DIR = '/Audio/Temp_RT/lichen.liu/DVUtility'
+NAS_DIR = '/DV_RT/DV_Utility/DVUtility'
 NAS_ZIP_PATH = NAS_DIR + '/DV_Utility.zip'
 NAS_VERSION_PATH = NAS_DIR + '/version.json'
 NAS_ZIP_URL = 'sftp://rt-nas.realsil.com.cn' + NAS_ZIP_PATH

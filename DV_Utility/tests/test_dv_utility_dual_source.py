@@ -20,10 +20,10 @@ import rtnas  # noqa: E402
 import setting_menu  # noqa: E402
 
 GCS = 'https://storage.googleapis.com/realtek-pccdcic-dv/Tool/tool_version.json'
-NAS = 'sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/Tool/tool_version.json'
+NAS = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/tool_version.json'
 ENTRY = {'gcs': GCS, 'nas': NAS}
 GCS_ZIP = 'https://storage.googleapis.com/realtek-pccdcic-dv/Tool/t.zip'
-NAS_ZIP = 'sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/Tool/t.zip'
+NAS_ZIP = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/t.zip'
 
 
 def _manifest(version, zip_url):

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import dv_utility  # noqa: E402
 import rtnas  # noqa: E402
 
-SFTP_URL = 'sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/Tool/v.json'
+SFTP_URL = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/v.json'
 
 
 @pytest.fixture(scope="module")

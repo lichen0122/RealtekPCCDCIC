@@ -51,7 +51,7 @@ DEFAULT_CREDENTIAL_PATH = Path.home() / ".PCDV" / "rtnas" / "credential.json"
 # Release layout (spec §27.6): a GCS object <dir>/<file> of the release bucket
 # lives on the NAS at <NAS_RELEASE_ROOT>/<dir>/<file>.
 GCS_RELEASE_PREFIX = "https://storage.googleapis.com/realtek-pccdcic-dv/"
-NAS_RELEASE_ROOT = "/Audio/Temp_RT/lichen.liu"
+NAS_RELEASE_ROOT = "/DV_RT/DV_Utility"
 
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
 # fetched from the NAS trustworthy (spec §27.5). The private half lives only on

@@ -14,7 +14,7 @@ def _write(tmp_path, data):
 
 def test_accepts_https_and_rt_nas_sftp(tmp_path):
     data = {"工具 A": "https://storage.googleapis.com/b/a_version.json",
-            "工具 B": "sftp://rt-nas.realsil.com.cn/Audio/Temp_RT/lichen.liu/B/b_version.json"}
+            "工具 B": "sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/B/b_version.json"}
     assert setting_menu.validate(_write(tmp_path, data)) == data
 
 
