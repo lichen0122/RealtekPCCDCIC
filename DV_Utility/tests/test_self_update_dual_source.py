@@ -16,7 +16,7 @@ import rtnas
 import update_check as uc
 
 GCS_ZIP = uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'
-NAS_ZIP = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/DVUtility/DV_Utility.zip'
+NAS_ZIP = 'sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/DVUtility/DV_Utility.zip'
 
 
 class _Resp:

@@ -27,9 +27,9 @@ def test_is_sftp_url():
 
 def test_parse_sftp_url_default_port():
     assert rtnas.parse_sftp_url(
-        "sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/PCDICskills/app.zip"
+        "sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/PCDICskills/app.zip"
     ) == ("rt-nas.realsil.com.cn", 22,
-          "/DV_RT/DV_Utility/PCDICskills/app.zip")
+          "/PC/DV_RT/DV_Utility/PCDICskills/app.zip")
 
 
 def test_parse_sftp_url_explicit_port_and_quoted_path():
@@ -202,11 +202,11 @@ class FakeSftp:
 # ── makedirs ─────────────────────────────────────────────────────────────────
 
 def test_makedirs_creates_missing_levels_only():
-    sftp = FakeSftp(dirs={"/", "/DV_RT"})
-    rtnas.makedirs(sftp, "/DV_RT/DV_Utility/PCDICskills")
-    assert ("mkdir", "/DV_RT") not in sftp.calls
-    assert sftp.calls == [("mkdir", "/DV_RT/DV_Utility"),
-                          ("mkdir", "/DV_RT/DV_Utility/PCDICskills")]
+    sftp = FakeSftp(dirs={"/", "/PC/DV_RT"})
+    rtnas.makedirs(sftp, "/PC/DV_RT/DV_Utility/PCDICskills")
+    assert ("mkdir", "/PC/DV_RT") not in sftp.calls
+    assert sftp.calls == [("mkdir", "/PC/DV_RT/DV_Utility"),
+                          ("mkdir", "/PC/DV_RT/DV_Utility/PCDICskills")]
 
 
 def test_makedirs_noop_when_present():

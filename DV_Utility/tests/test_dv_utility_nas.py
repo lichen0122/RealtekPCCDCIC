@@ -15,8 +15,8 @@ import dv_utility
 import rtnas
 
 ZIP = 'Tool.zip'
-SFTP_URL = f'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/{ZIP}'
-REMOTE = f'/DV_RT/DV_Utility/Tool/{ZIP}'
+SFTP_URL = f'sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/Tool/{ZIP}'
+REMOTE = f'/PC/DV_RT/DV_Utility/Tool/{ZIP}'
 
 
 def _zip_bytes(entries):
@@ -147,12 +147,12 @@ def test_download_file_auth_error_forgets_login_and_says_so(monkeypatch, tmp_pat
 def test_get_newest_version_reads_sftp_manifest(monkeypatch):
     inst = dv_utility.AutoUpdateGUI.__new__(dv_utility.AutoUpdateGUI)
     inst.nas_store = _FakeStore()
-    inst.target = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/v.json'
+    inst.target = 'sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/Tool/v.json'
     inst.get_install_dir = lambda: 'C:/PCDV'
     manifest = {
         'target_directory': 'Tool', 'current_version': 'v.json', 'exe_name': 'app/app.exe',
         'version': '1', 'release_note': '說明',
-        'nas_path': '/DV_RT/DV_Utility/Tool/v.json',
+        'nas_path': '/PC/DV_RT/DV_Utility/Tool/v.json',
         'update_info': [{'url': SFTP_URL, 'overwrite': True, 'extract_to': 'install_dir',
                          'sha256': 'ab' * 32}],
     }
@@ -304,7 +304,7 @@ def test_prompt_nas_login_reports_unexpected_errors(monkeypatch):
 def _sftp_manifest_inst(monkeypatch, manifest_bytes):
     inst = dv_utility.AutoUpdateGUI.__new__(dv_utility.AutoUpdateGUI)
     inst.nas_store = _FakeStore()
-    inst.target = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/v.json'
+    inst.target = 'sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/Tool/v.json'
     inst.get_install_dir = lambda: 'C:/PCDV'
     monkeypatch.setattr(dv_utility.rtnas, 'fetch_url',
                         lambda url, store=None, **kw: manifest_bytes)
@@ -312,7 +312,7 @@ def _sftp_manifest_inst(monkeypatch, manifest_bytes):
 
 
 _MANIFEST = {'target_directory': 'Tool', 'current_version': 'v.json', 'exe_name': 'app/app.exe',
-             'nas_path': '/DV_RT/DV_Utility/Tool/v.json',
+             'nas_path': '/PC/DV_RT/DV_Utility/Tool/v.json',
              'version': '1', 'update_info': [{'url': SFTP_URL, 'overwrite': True,
                                               'extract_to': 'install_dir', 'sha256': 'ab' * 32}]}
 
@@ -362,7 +362,7 @@ def test_check_for_update_reports_a_bad_signature(monkeypatch):
 def test_signed_manifest_of_another_tool_is_rejected(monkeypatch):
     private, public = rtnas.generate_signing_key()
     monkeypatch.setattr(rtnas, 'TRUSTED_RELEASE_KEYS', (public,))
-    other = dict(_MANIFEST, nas_path='/DV_RT/DV_Utility/OtherTool/v.json')
+    other = dict(_MANIFEST, nas_path='/PC/DV_RT/DV_Utility/OtherTool/v.json')
     inst = _sftp_manifest_inst(monkeypatch, json.dumps(rtnas.sign_manifest(other, private)).encode('utf-8'))
     with pytest.raises(rtnas.IntegrityError):
         inst.get_newest_version()

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import dv_utility  # noqa: E402
 import rtnas  # noqa: E402
 
-SFTP_URL = 'sftp://rt-nas.realsil.com.cn/DV_RT/DV_Utility/Tool/tool_version.json'
+SFTP_URL = 'sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/Tool/tool_version.json'
 MANIFEST = {'target_directory': 'Tool', 'current_version': 'version.json',
             'exe_name': 'app/app.exe', 'version': '2026-11-20-000', 'release_note': '說明',
             'update_info': []}
