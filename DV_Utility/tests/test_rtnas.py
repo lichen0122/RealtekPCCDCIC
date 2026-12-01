@@ -15,6 +15,32 @@ import pytest
 import rtnas
 
 
+@pytest.fixture(autouse=True)
+def _nas_on(monkeypatch):
+    """The shipped default is NAS_ENABLED = False; these tests exercise the NAS channel itself."""
+    monkeypatch.setattr(rtnas, "NAS_ENABLED", True)
+
+
+def test_nas_off_fails_fast_without_login(monkeypatch):
+    monkeypatch.setattr(rtnas, "NAS_ENABLED", False)
+
+    class NoStore:
+        def load(self):
+            raise AssertionError("credentials must not be read while the NAS is off")
+    with pytest.raises(rtnas.RtnasError) as e:
+        rtnas.fetch_url("sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/T/v.json", store=NoStore())
+    assert not isinstance(e.value, rtnas.AuthError)   # no login prompt in DV_Utility
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "u", "p")
+
+
+def test_nas_off_publish_release_is_a_logged_no_op(monkeypatch, tmp_path):
+    monkeypatch.setattr(rtnas, "NAS_ENABLED", False)
+    lines = []
+    rtnas.publish_release([(tmp_path / "missing.zip", "/x/missing.zip")], log=lines.append)
+    assert lines and "off" in lines[0]
+
+
 # ── URL parsing ──────────────────────────────────────────────────────────────
 
 def test_is_sftp_url():

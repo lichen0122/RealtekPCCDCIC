@@ -53,6 +53,11 @@ DEFAULT_CREDENTIAL_PATH = Path.home() / ".PCDV" / "rtnas" / "credential.json"
 GCS_RELEASE_PREFIX = "https://storage.googleapis.com/realtek-pccdcic-dv/"
 NAS_RELEASE_ROOT = "/PC/DV_RT/DV_Utility"
 
+# RT NAS on/off (owner 2026-12-01: releases go to GCS only). False: publish_release skips
+# the NAS and connect / connect_url fail at once with RtnasError, without contacting the NAS
+# or asking for a login. Set True to bring the NAS channel back.
+NAS_ENABLED = False
+
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
 # fetched from the NAS trustworthy (spec §27.5). The private half lives only on
 # the publisher's machine (DEFAULT_SIGNING_KEY_PATH, DPAPI-encrypted).
@@ -364,6 +369,8 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
 
     Raises :class:`HostKeyError`, :class:`AuthError` (bad login) or
     :class:`RtnasError` (network). Use as ``with connect(...) as sftp:``."""
+    if not NAS_ENABLED:
+        raise RtnasError("the RT NAS source is turned off")
     import socket
 
     try:
@@ -405,6 +412,8 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
 def connect_url(url, *, store=None, connect=connect, timeout=CONNECT_TIMEOUT):
     """Connect to the host named by *url* with the saved credentials.
     Returns ``(session, remote_path)``; :class:`AuthError` if none are saved."""
+    if not NAS_ENABLED:
+        raise RtnasError("the RT NAS source is turned off")
     host, port, path = parse_sftp_url(url)
     creds = (store or CredentialStore()).load()
     if creds is None:
@@ -597,6 +606,9 @@ def publish_release(plan, *, key_store=None, session=None, log=print,
     """Sign and upload a ``[(local_path, nas_path)]`` release plan. Every source
     is checked before the signing key is loaded or the NAS is contacted; files
     the manifests reference but the plan lacks are copied from GCS."""
+    if not NAS_ENABLED:
+        log("RT NAS publishing is off (rtnas.NAS_ENABLED = False); skipped.")
+        return
     import tempfile
 
     for src, _dest in plan:
