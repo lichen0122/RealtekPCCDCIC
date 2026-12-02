@@ -20,6 +20,13 @@ import update_check
 import update_install
 import rtnas
 import setting_menu
+try:
+    import rt_support   # build-time dependency (release_dv_utility.py); absent in a plain checkout
+except ImportError:
+    rt_support = None
+
+# Packaged build: tool ids enabled at start; None = source run, no filtering.
+_RUNTIME_TOOLS = None
 
 
 # --------------------------------------------------------------------------- #
@@ -174,6 +181,17 @@ def get_bundled_path(filename):
 def _is_packaged_exe():
     """True in the Nuitka-built DV_Utility.exe (no repo copy of the menu there)."""
     return "__compiled__" in globals()
+
+
+def filter_menu(menu, tools):
+    """Menu entries to show: entries outside the release bucket stay; the others need their
+    tool id in *tools*."""
+    out = {}
+    for name, entry in menu.items():
+        ids = {rt_support.menu_id_for_url(u) for u in setting_menu.sources(entry)} - {None}
+        if not ids or ids & set(tools):
+            out[name] = entry
+    return out
 
 
 def repo_setting_path():
@@ -429,6 +447,8 @@ class AutoUpdateGUI(QMainWindow):
             self.setting_file, store=self.nas_store,
             fallback_path=None if _is_packaged_exe() else repo_setting_path(), log=log.warning)
         self.setting_source = source
+        if _RUNTIME_TOOLS is not None:
+            menu = filter_menu(menu, _RUNTIME_TOOLS)
         log.info('tool menu from %s (%d tools)', source, len(menu))
         return menu
 
@@ -1799,6 +1819,18 @@ if __name__ == "__main__":
     splash = create_loading_splash(app)
     splash.show()
     app.processEvents()      # 立即繪製 splash; 之後的同步初始化期間它會持續顯示
+
+    if _is_packaged_exe():
+        if rt_support is None:          # build made without its build dependency
+            log.warning('rt: e4')
+            splash.close()
+            sys.exit(3)
+        _RUNTIME_TOOLS = rt_support.enabled_tools()
+        if "DVUtility" not in _RUNTIME_TOOLS:
+            log.warning('rt: e3')
+            splash.close()
+            rt_support.show_notice("DV Utility")
+            sys.exit(3)
 
     try:
         inst = AutoUpdateGUI(app)   # 下載設定檔 + 建立主視窗 (期間 splash 持續顯示)

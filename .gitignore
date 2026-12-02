@@ -24,3 +24,7 @@ hsm.config.yaml
 ctc_sign/hsm-cli-windows-x64.exe
 ctc_sign/hsm.config.yaml
 /ctc_sign
+
+# build-time runtime data (generated)
+_runtime_blob.py
+DV_Utility/rt_support.py

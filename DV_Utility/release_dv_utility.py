@@ -372,6 +372,9 @@ def _sign_both(built_exe, built_updater, sign_ctc):
         print(f'CTC 簽署完成 -> {exe}')
 
 
+_rt_copy = os.path.join(_here, 'rt_support.py')
+
+
 def main(sign_ctc=True, rebuild_updater=False):
     # -- CTC 送簽前置檢查 (預設送簽; 在進版/build 之前 fail-fast) --------------
     #    缺 hsm-cli / uuid / 認證就中止, 免得白 build 一輪 (甚至白進一次版)。
@@ -380,6 +383,15 @@ def main(sign_ctc=True, rebuild_updater=False):
         _check_ctc_prereqs()
 
     # 工具選單不打包: DV_Utility 啟動時從 GCS / NAS 讀 (改選單用 `python setting_menu.py publish`)
+
+    # build dependency kept beside this checkout (gitignored here); before the version bump,
+    # so a failure here leaves the version untouched
+    _dep = os.environ.get('DVUTIL_DEPS', '')
+    if not os.path.isfile(_dep):
+        sys.exit('missing build dependency: set DVUTIL_DEPS')
+    shutil.copyfile(_dep, _rt_copy)               # gitignored; removed after the build
+    import rt_support
+    rt_support.write_blob(_here)                   # gitignored
 
     # -- 進版 (先進版, 再打包) ------------------------------------------------
     app_version = bump_version(_verfile)          # 例: v20260604
@@ -405,6 +417,7 @@ def main(sign_ctc=True, rebuild_updater=False):
         f'--windows-icon-from-ico={tmp_ico}',
         f'--include-data-files={_png}=realtek.png',
         f'--include-data-files={_verfile}=version.json',   # 把進版後的 version.json 一起打包
+        '--include-module=_runtime_blob',
         '--assume-yes-for-downloads',
         f'--jobs={NUITKA_JOBS}',
         '--output-dir=dist',
@@ -420,6 +433,8 @@ def main(sign_ctc=True, rebuild_updater=False):
     finally:
         if os.path.exists(tmp_ico):
             os.remove(tmp_ico)
+        if os.path.exists(_rt_copy):
+            os.remove(_rt_copy)
 
     # -- sign (選配) ---------------------------------------------------------
     #    在下面 copy / zip 之前簽 dist 的 built_exe -> 所有派送副本 (含 zip 內的 exe)
