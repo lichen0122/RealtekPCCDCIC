@@ -69,19 +69,24 @@ def _no_login(*a, **k):
     raise rtnas.AuthError('no saved RT NAS credentials')
 
 
-def test_signed_nas_manifest_newer_than_current_skips_gcs(monkeypatch):
+def test_gcs_asked_with_a_short_timeout_while_the_nas_answers(monkeypatch):
     raw = _signed_nas(monkeypatch)
-    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, current='v20261130',
-                             get=lambda *a, **k: pytest.fail('GCS used while the NAS has a newer release'))
+    seen = []
+
+    def get(url, timeout=None):
+        seen.append(timeout)
+        return _Resp(_gcs_manifest())
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=get)
     assert info['source'] == 'NAS' and info['zip_url'] == NAS_ZIP
+    assert seen == [uc._GCS_SECOND_TIMEOUT]
 
 
-@pytest.mark.parametrize('current', [None, 'v20261201'])
-def test_nas_not_newer_takes_newer_gcs_release(monkeypatch, current):
+def test_nas_not_newer_takes_newer_gcs_release_and_keeps_the_nas_one(monkeypatch):
     raw = _signed_nas(monkeypatch)
-    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, current=current,
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw,
                              get=lambda *a, **k: _Resp(_gcs_manifest(version='v20261203')))
     assert info['source'] == 'GCS' and info['version'] == 'v20261203'
+    assert info['nas_fallback']['source'] == 'NAS' and info['nas_fallback']['version'] == 'v20261201'
 
 
 @pytest.mark.parametrize('get', [lambda *a, **k: _Resp(_gcs_manifest(version='v20261130')),
@@ -91,6 +96,15 @@ def test_nas_answer_stands_when_gcs_older_same_or_down(monkeypatch, get):
     raw = _signed_nas(monkeypatch)
     info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=get)
     assert info['source'] == 'NAS' and info['version'] == 'v20261201'
+
+
+def test_banner_and_updater_pick_the_same_release(monkeypatch):
+    """installed 1130, NAS 1201, GCS 1203: the banner offers 1203 and the updater fetches 1203."""
+    raw = _signed_nas(monkeypatch)
+    monkeypatch.setattr(uc, '_is_packaged', lambda: True)
+    get = lambda *a, **k: _Resp(_gcs_manifest(version='v20261203'))
+    offer = uc.check_for_update('v20261130', fetch=lambda u, store=None: raw, get=get)
+    assert offer['version'] == uc.fetch_manifest(fetch=lambda u, store=None: raw, get=get)['version'] == 'v20261203'
 
 
 def test_check_for_update_offers_gcs_release_missing_on_nas(monkeypatch):
@@ -237,3 +251,26 @@ def test_run_update_gcs_download_failure_is_not_retried(tmp_path):
 
 def test_failure_message_names_both_sources():
     assert 'GCS 與公司 RT NAS' in dv_updater.failure_message(requests.ConnectionError('x'))
+
+
+def test_run_update_gcs_pick_failing_installs_the_nas_release(tmp_path):
+    """GCS was picked over a working NAS (newer), its zip fails: the NAS release still installs."""
+    target = tmp_path / 'DV_Utility.exe'
+    target.write_bytes(b'OLD')
+    statuses, urls = [], []
+    nas_info = {'version': 'v20261201', 'zip_url': NAS_ZIP, 'sha256': 'abc', 'source': 'NAS'}
+    gcs_info = dict(_gcs_manifest(version='v20261203'), source='GCS', nas_fallback=nas_info)
+
+    def download(info, dest, progress_cb=None):
+        urls.append(info['zip_url'])
+        if info['zip_url'] == GCS_ZIP:
+            raise requests.ConnectionError('reset')
+        with open(dest, 'wb') as f:
+            f.write(_zip_payload())
+
+    v = dv_updater.run_update(str(target), statuses.append, lambda d, t: None,
+                              fetch_manifest=lambda **k: gcs_info, download=download,
+                              fetch_gcs_manifest=lambda: pytest.fail('GCS manifest re-read'))
+    assert v == 'v20261201' and target.read_bytes() == b'NEW-EXE'
+    assert urls == [GCS_ZIP, NAS_ZIP]
+    assert any('改從公司 RT NAS' in s for s in statuses)

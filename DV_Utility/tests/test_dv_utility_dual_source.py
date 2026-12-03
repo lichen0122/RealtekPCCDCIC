@@ -136,11 +136,11 @@ def _nas_down(monkeypatch, exc=None):
                         _raise(exc or rtnas.RtnasError('cannot reach rt-nas: timed out')))
 
 
-def test_nas_reachable_never_touches_gcs(tmp_path, monkeypatch):
+def test_nas_reachable_installs_from_the_nas_when_gcs_is_not_newer(tmp_path, monkeypatch):
     inst, rec = _inst(tmp_path)
     calls = _no_thread(monkeypatch)
     _nas_serves(monkeypatch, _manifest('2', NAS_ZIP))
-    monkeypatch.setattr(dv_utility.requests, 'get', lambda *a, **k: pytest.fail('GCS used while the NAS is up'))
+    monkeypatch.setattr(dv_utility.requests, 'get', lambda url, timeout=None: _Resp(_manifest('2', GCS_ZIP)))
 
     inst.check_for_update()
 
@@ -400,3 +400,42 @@ def test_nas_newer_than_installed_does_not_ask_gcs(tmp_path, monkeypatch):
     inst.check_for_update()
 
     assert inst.target == NAS and inst.update_required is True
+
+
+@pytest.fixture(autouse=True)
+def _gcs_not_marked_down(monkeypatch):
+    monkeypatch.setattr(dv_utility, '_gcs_down_until', 0.0)
+
+
+def test_fresh_install_takes_newer_release_from_gcs_with_one_fetch(tmp_path, monkeypatch):
+    inst, rec = _inst(tmp_path)
+    _no_thread(monkeypatch)
+    _nas_serves(monkeypatch, _manifest('2026-12-01-000', NAS_ZIP))
+    gets = []
+
+    def get(url, timeout=None):
+        gets.append((url, timeout))
+        return _Resp(_manifest('2026-12-02-000', GCS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get', get)
+
+    inst.check_for_update()
+
+    assert inst.target == GCS and inst.extract_info[0][0] == GCS_ZIP
+    assert gets == [(GCS, dv_utility._GCS_CHECK_TIMEOUT)]
+
+
+def test_gcs_failure_is_not_retried_at_the_next_launch(tmp_path, monkeypatch):
+    _installed(tmp_path, '2026-12-02-000')
+    _nas_serves(monkeypatch, _manifest('2026-12-02-000', NAS_ZIP))
+    gets = []
+
+    def down(url, timeout=None):
+        gets.append(url)
+        raise requests.ConnectionError('blocked')
+    monkeypatch.setattr(dv_utility.requests, 'get', down)
+    _no_thread(monkeypatch)
+    for _ in range(2):
+        inst, rec = _inst(tmp_path)
+        inst.check_for_update()
+        assert inst.target == NAS and inst.update_required is False
+    assert gets == [GCS]

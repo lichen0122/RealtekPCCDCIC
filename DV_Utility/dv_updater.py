@@ -172,8 +172,9 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
                fetch_gcs_manifest=None):
     """執行一次更新; 成功回新版本字串, 失敗丟例外 (呼叫端負責顯示並重啟舊版)。
 
-    先 NAS、不通才 GCS (update_check.fetch_manifest); NAS 的 zip 下載失敗 (斷線 / sha256 不符)
-    時改讀 GCS 的 version.json 從 GCS 重下一次。
+    update_check.fetch_manifest picks the newer of NAS and GCS (NAS first). A failed NAS zip
+    download (disconnect / sha256 mismatch) retries from GCS; a failed GCS zip download, when
+    GCS was picked over a working NAS, installs the NAS release instead.
 
     status(text): 不確定時長的階段; progress(done, total): 下載進度。
     失敗時清掉暫存; 若 swap 途中 target 被騰空, 盡力從 .bak 還原, 確保使用者仍有 app 可開。
@@ -196,6 +197,20 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
         try:
             (download or download_zip)(info, part, progress_cb=progress)
         except (rtnas.RtnasError, OSError, requests.RequestException) as e:
+            nas_info = info.get('nas_fallback')
+            if source_label(info) == 'GCS' and nas_info and not isinstance(e, PermissionError):
+                # GCS had a newer release but its zip failed: the NAS release is still an update
+                _log(target, f'GCS download failed: {e!r}; installing the RT NAS release')
+                _remove_quiet(part)
+                info = nas_info
+                version = info.get('version', '')
+                status(f'GCS 下載失敗, 改從公司 RT NAS 下載 … ({version})')
+                (download or download_zip)(info, part, progress_cb=progress)
+                status('安裝中 …')
+                extract_main_exe(part, new_exe)
+                _remove_quiet(part)
+                swap_with_backup(target, new_exe)
+                return version
             if source_label(info) != 'NAS' or isinstance(e, PermissionError):
                 raise
             # NAS 下載途中斷線或內容不符 (IntegrityError 也是 RtnasError): 改讀 GCS 的 version.json, 從 GCS 重下

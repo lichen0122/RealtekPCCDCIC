@@ -107,7 +107,7 @@ def check_menu(data):
 
 
 # ── reading the menu (DV_Utility at start) ───────────────────────────────────
-_GCS_EXTRA_WAIT = 2     # seconds GCS may still take once the NAS has answered
+_GCS_EXTRA_WAIT = 0.5   # seconds GCS may still take once the NAS has answered
 
 
 def _published(doc):
@@ -146,8 +146,9 @@ def load_menu(cache_path, store=None, get=None, fetch=None, fallback_path=None, 
     """The tool menu and where it came from: the NAS, else GCS, else the last menu loaded
     (``cache_path``), else ``fallback_path`` (the repo file when run from source).
 
-    GCS is read alongside the NAS (so it adds no start-up time): a menu whose NAS publish was
-    skipped or failed still arrives, because a GCS menu published later than the NAS one wins.
+    GCS is read alongside the NAS (at most _GCS_EXTRA_WAIT more once the NAS has answered): a
+    menu whose NAS publish was skipped or failed still arrives, because a GCS menu published
+    later than the NAS one wins.
     A menu read from GCS or the NAS replaces the cache, so the next start works offline too."""
     def note(msg, *args):
         if log:

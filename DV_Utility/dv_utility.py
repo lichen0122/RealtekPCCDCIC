@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QObject, QTimer
 from PySide6.QtGui import QFont, QIcon, QShortcut, QKeySequence, QPixmap, QTextOption
 import threading
+import time
 import requests
 import json
 import subprocess
@@ -42,8 +43,12 @@ _RUNTIME_TOOLS = None
 _CONNECT_TIMEOUT = 15
 _READ_TIMEOUT    = 60
 _HTTP_TIMEOUT    = (_CONNECT_TIMEOUT, _READ_TIMEOUT)
+# GCS asked for a newer release while the NAS answered: short, and not retried for a while
+_GCS_CHECK_TIMEOUT = (2, 5)
+_GCS_DOWN_SECONDS  = 600
+_gcs_down_until    = 0.0
 
-# 工具選單: 啟動時先從 GCS 讀 DVUtility/menu.json, 不通改讀 RT NAS 上已簽章的那份 (setting_menu.py),
+# 工具選單: 啟動時讀 RT NAS 上已簽章的 DVUtility/menu.json, 不通 (或 GCS 那份較新) 用 GCS 的 (setting_menu.py),
 # 兩邊都不通用上次成功讀到的副本 (resource/setting.json); 從原始碼執行時最後再退回 repo 內那份。
 # 不打包進 exe: 改選單只要 `python setting_menu.py publish`, 不必發一版 DV_Utility。
 _REPO_SETTING = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -456,7 +461,7 @@ class AutoUpdateGUI(QMainWindow):
                 json.dump("", f)
 
     def load_setting(self):
-        """工具選單: GCS -> RT NAS (驗簽章) -> 上次的副本 -> (原始碼執行時) repo 那份。
+        """工具選單: RT NAS (驗簽章; GCS 較新則 GCS) -> GCS -> 上次的副本 -> (原始碼執行時) repo 那份。
 
         JSON 一律以 UTF-8 解碼 (zh-TW 機器預設 cp950, 中文會 UnicodeDecodeError 或亂碼)。"""
         menu, source = setting_menu.load_menu(
@@ -916,7 +921,7 @@ class AutoUpdateGUI(QMainWindow):
     _UPDATE_LOGIN_INTRO = "GCS 無法連線, DV_Utility 的更新改從公司 RT NAS 檢查"
 
     def _check_update(self):
-        """背景執行緒: 比對最新版本 (先 GCS, 不通才讀 NAS 上已簽章的), 有新版就通知 GUI thread 顯示更新按鈕。
+        """背景執行緒: 比對最新版本 (NAS 上已簽章的與 GCS 較新者; NAS 不通只看 GCS), 有新版就通知 GUI thread 顯示更新按鈕。
         GCS 不通且這台電腦沒存 NAS 登入 / 已存的密碼被拒 -> 請 GUI thread 跳出 NAS 登入視窗;
         連不上 NAS 等其他錯誤靜默略過 (只記 log)。"""
         try:
@@ -1303,22 +1308,28 @@ class AutoUpdateGUI(QMainWindow):
                        'current_version', 'exe_name', 'release_note', 'current_version_info')
 
     def _prefer_newer_gcs(self):
-        """The NAS answered with nothing newer than the installed version: a release whose NAS
-        upload was skipped or failed is still on GCS, so ask GCS too. GCS wins only with a release
-        newer than both the installed one and the NAS offer (an offer never steps back)."""
+        """The NAS answered with nothing newer than the installed version (or nothing is
+        installed): a release whose NAS upload was skipped or failed is still on GCS, so ask GCS
+        too. GCS wins only with a release newer than both the installed one and the NAS offer (an
+        offer never steps back). Short timeout, and a GCS failure is not retried for
+        _GCS_DOWN_SECONDS, so a PC that cannot reach GCS does not wait at every tool launch."""
+        global _gcs_down_until
         installed = (getattr(self, 'current_version_info', None) or {}).get('version')
         gcs = self._next_source_url()
-        if not (installed and rtnas.is_sftp_url(getattr(self, 'target', ''))
-                and gcs and not rtnas.is_sftp_url(gcs)):
+        if not (rtnas.is_sftp_url(getattr(self, 'target', '')) and gcs and not rtnas.is_sftp_url(gcs)):
             return
         nas_version = self.newest_version_info.get('version')
-        if rtnas.is_newer(nas_version, installed):
+        if installed and rtnas.is_newer(nas_version, installed):
+            return
+        if time.monotonic() < _gcs_down_until:
             return
         try:
-            r = requests.get(gcs, timeout=_HTTP_TIMEOUT)
+            r = requests.get(gcs, timeout=_GCS_CHECK_TIMEOUT)
             r.raise_for_status()
-            gcs_version = json.loads(r.text).get('version')
+            gcs_manifest = json.loads(r.text)
+            gcs_version = gcs_manifest.get('version')
         except Exception as e:
+            _gcs_down_until = time.monotonic() + _GCS_DOWN_SECONDS
             log.info('check_for_update: GCS check failed (%s); the RT NAS answer stands', e)
             return
         if not (rtnas.is_newer(gcs_version, installed) and rtnas.is_newer(gcs_version, nas_version)):
@@ -1328,7 +1339,7 @@ class AutoUpdateGUI(QMainWindow):
         saved = {k: getattr(self, k, None) for k in self._MANIFEST_ATTRS}
         try:
             self.target = gcs
-            self.get_newest_version()
+            self.get_newest_version(manifest=gcs_manifest)
             self.get_current_version()
         except Exception:
             log.exception('check_for_update: reading the GCS manifest failed; the RT NAS answer stands')
@@ -1348,9 +1359,15 @@ class AutoUpdateGUI(QMainWindow):
                 if isinstance(e, PermissionError) or not self._switch_source(e):
                     raise
 
-    def get_newest_version(self):
+    def get_newest_version(self, manifest=None):
+        """manifest: the https manifest already read for self.target (not fetched again)."""
         log.info('get_newest_version: fetching %s', self.target)
-        if rtnas.is_sftp_url(self.target):
+        if manifest is not None and not rtnas.is_sftp_url(self.target):
+            self.newest_version_info = manifest
+            nas = self._nas_source_url()
+            if nas:
+                save_nas_manifest_cache(self.get_install_dir(), nas, manifest)
+        elif rtnas.is_sftp_url(self.target):
             try:
                 body = rtnas.fetch_url(self.target, store=self.nas_store)
             except rtnas.AuthError:

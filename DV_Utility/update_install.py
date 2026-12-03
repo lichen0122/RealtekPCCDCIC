@@ -194,13 +194,14 @@ def _replace_file(src, dst):
         if isinstance(exc, PermissionError) or not _is_cross_volume(exc):
             raise
     tmp = dst + '.pcdv_new'
+    _remove_bak(tmp)        # left by an install that was killed mid-copy
     try:
         shutil.copy2(src, tmp)
         os.replace(tmp, dst)
     except BaseException:
         _remove_bak(tmp)
         raise
-    os.remove(src)
+    _remove_bak(src)        # dst is already new; staging is rmtree'd afterwards anyway
 
 
 def _remove_bak(path):

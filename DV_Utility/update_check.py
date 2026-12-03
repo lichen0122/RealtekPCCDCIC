@@ -21,6 +21,7 @@ GCS_ZIP_PREFIX = 'https://storage.googleapis.com/realtek-pccdcic-dv/DVUtility/'
 VERSION_URL = rtnas.build_sftp_url(rtnas.NAS_HOST, rtnas.NAS_RELEASE_ROOT + '/DVUtility/version.json')
 NAS_VERSION_URL = VERSION_URL
 _GCS_TIMEOUT = (5, 15)      # (connect, read) 秒
+_GCS_SECOND_TIMEOUT = (2, 5)  # GCS asked only for a newer release while the NAS answered
 
 
 def _version_key(v):
@@ -39,13 +40,13 @@ def _is_packaged():
     return globals().get('__compiled__') is not None
 
 
-def fetch_gcs_manifest(get=None):
+def fetch_gcs_manifest(get=None, timeout=None):
     """從 GCS 讀 DV_Utility 的 version.json; 回傳 manifest dict (加上 source="GCS")。
 
     GCS bucket 只有發佈者能寫, 所以不驗簽章; 但 zip_url 必須在同一個 DVUtility/ 目錄、且帶 sha256,
     不符丟 rtnas.IntegrityError; 連不上 / HTTP 錯誤丟 requests 例外。
     """
-    r = (get or requests.get)(GCS_VERSION_URL, timeout=_GCS_TIMEOUT)
+    r = (get or requests.get)(GCS_VERSION_URL, timeout=timeout or _GCS_TIMEOUT)
     r.raise_for_status()
     info = json.loads(r.text)
     if not isinstance(info, dict):
@@ -59,15 +60,18 @@ def fetch_gcs_manifest(get=None):
     return info
 
 
-def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None, current=None):
-    """先 NAS、不通 (或沒有較新版) 才 GCS: 回傳 manifest dict, info["source"] = "NAS" 或 "GCS"。
+def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None):
+    """The newest DV_Utility manifest: info["source"] = "NAS" or "GCS".
 
-    NAS 失敗時呼叫 on_fallback(exc) (可選, 供顯示 / log), 再讀 GCS。兩邊都失敗: NAS 是因為
-    沒有 / 被拒的登入 (rtnas.AuthError) 就丟它 (主程式據此請使用者登入), 否則丟 GCS 的例外。
+    The RT NAS first; on a NAS failure on_fallback(exc) is called (optional, for display / log)
+    and GCS is read. When both fail, a missing / rejected NAS login (rtnas.AuthError) is raised
+    (the main window then asks for the login), otherwise the GCS error.
 
-    NAS 的版本不比 current 新 (current=None: 一律) 時也讀 GCS, GCS 較新就用 GCS — NAS 上傳
-    被略過 / 失敗的 release 仍會送到; GCS 較舊或不通則維持 NAS 的答案 (不退版)。
-    更新器 (dv_updater) 不傳 current, 因此與主程式提示的版本一致。
+    When the NAS answers, GCS is read as well (short timeout) and wins only with a newer
+    version: a release whose NAS upload was skipped or failed still arrives, an older or
+    unreachable GCS leaves the NAS answer (never a step back). The main window and dv_updater
+    both call this, so the version the banner offers is the one that gets installed. A GCS
+    pick carries the NAS manifest as info["nas_fallback"] for a failed GCS download.
     """
     try:
         nas = fetch_nas_manifest(store=store, fetch=fetch)
@@ -76,13 +80,14 @@ def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None, current=N
         if on_fallback:
             on_fallback(e)
     else:
-        if current and is_newer(nas.get('version', ''), current):
-            return nas
         try:
-            gcs = fetch_gcs_manifest(get=get)
+            gcs = fetch_gcs_manifest(get=get, timeout=_GCS_SECOND_TIMEOUT)
         except Exception:
             return nas
-        return gcs if is_newer(gcs.get('version', ''), nas.get('version', '')) else nas
+        if is_newer(gcs.get('version', ''), nas.get('version', '')):
+            gcs['nas_fallback'] = nas
+            return gcs
+        return nas
     try:
         return fetch_gcs_manifest(get=get)
     except Exception:
@@ -109,14 +114,14 @@ def fetch_nas_manifest(store=None, fetch=None):
 
 
 def check_for_update(current_version, store=None, fetch=None, get=None):
-    """讀 version.json (先 NAS、不通或 NAS 沒有較新版時讀 GCS) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
+    """讀 version.json (fetch_manifest: NAS + GCS 較新者) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
 
     GCS 也不通且未存 NAS 登入 / NAS 拒絕已存的密碼 -> 丟 rtnas.AuthError (主程式據此跳出登入視窗);
     其他錯誤 (兩邊都連不上 / 簽章不符 ...) 照常丟出。
     """
     if not _is_packaged():
         return None
-    info = fetch_manifest(store=store, fetch=fetch, get=get, current=current_version)
+    info = fetch_manifest(store=store, fetch=fetch, get=get)
     latest = info.get('version', '')
     if latest and is_newer(latest, current_version):
         return info
