@@ -58,11 +58,12 @@ python release_dv_utility.py --publish-nas
 (需先 `python rtnas.py keygen` / `python rtnas.py login`)。zip 換過 (CTC 簽章重打包) 卻沒重算
 manifest 時拒絕上傳。
 
-**更新雙來源: 先 GCS, 不通才 NAS**: 主程式 `update_check` 與 `dv_updater.exe` 先讀 GCS 的
-`DVUtility/version.json` (`zip_url` 必須在同一個 `DVUtility/` 目錄、帶 `sha256`); 連不上、HTTP 錯誤或
-內容不合格才改讀 NAS 上已簽章的 `version.json` (簽章、`nas_path`、NAS 上的 `zip_url` 與 `sha256` 全部要對),
-以使用者存好的 NAS 登入下載 zip。GCS 的 zip 下載失敗 (斷線 / sha256 不符) 也改從 NAS 重下。
-GCS 能用時不需要 NAS 登入; GCS 不通且沒存過 NAS 登入時, 主程式跳出 NAS 登入視窗。更新橫幅與更新視窗都顯示
+**更新雙來源: 先 NAS, 不通才 GCS** (owner 2026-12-03): 主程式 `update_check` 與 `dv_updater.exe` 先讀
+NAS 上已簽章的 `version.json` (簽章、`nas_path`、NAS 上的 `zip_url` 與 `sha256` 全部要對), 以使用者存好的
+NAS 登入下載 zip; 沒存登入、5 秒內連不上 (`rtnas.CLIENT_TIMEOUT`) 或內容不合格才改讀 GCS 的
+`DVUtility/version.json` (`zip_url` 必須在同一個 `DVUtility/` 目錄、帶 `sha256`)。NAS 的 zip 下載失敗
+(斷線 / sha256 不符) 也改從 GCS 重下。NAS 連不上後 60 秒內不再試 (`rtnas.NAS_DOWN_SECONDS`);
+NAS 拒絕已存的密碼時忘掉它。兩邊都不通且沒存過 NAS 登入時, 主程式跳出 NAS 登入視窗。更新橫幅與更新視窗都顯示
 來源 (「來源: GCS」/「來源: NAS」)。`dv_updater.exe` 不信任命令列帶來的網址, 自己重讀 manifest。
 
 更新視窗是 PySide6, 與主程式 splash 同一張深色卡片 (Realtek logo + 金黃進度條); 失敗時顯示原因、
@@ -71,7 +72,7 @@ log 路徑 (`dv_updater.log`, 在 exe 同層) 與「開啟目前版本」。
 ## 發佈到 GCS — `upload_to_gcs.py`
 
 `python upload_to_gcs.py` 把同一顆 zip 放上 GCS, 並上傳 `zip_url` 換成 GCS 的 `version.json`。
-新版預設讀這份 (NAS 是備援), 舊版 (v20261123 以前) 也只會讀這份, 所以每次發佈 GCS 與 NAS 兩邊都要上。
+新版在 NAS 不通時讀這份 (GCS 是備援), 舊版 (v20261202.3 以前) 先讀這份, 所以每次發佈 GCS 與 NAS 兩邊都要上。
 
 > 🚨 **這是正式發佈。** 只在確定要對所有人發佈時才執行。
 
@@ -102,7 +103,8 @@ log 路徑 (`dv_updater.log`, 在 exe 同層) 與「開啟目前版本」。
 `rtnas.py` 以**使用者自己的網域帳號**下載;`https://` 照舊。
 
 - 第一次開啟這類工具會跳出「登入公司 RT NAS」視窗,實際連線驗證通過才存;密碼以 Windows
-  DPAPI 加密存在 `~/.PCDV/rtnas/credential.json`,同一台電腦的其他工具共用。
+  DPAPI 加密存在 `~/.PCDV/rtnas/credential.json`,同一台電腦的其他工具共用。NAS + GCS 雙來源工具
+  只問一次: 按取消會寫 `~/.PCDV/rtnas/declined`, 之後直接用 GCS 不再詢問 (刪掉這個檔就會再問)。
 - NAS 拒絕已存的密碼 (例如公司改密碼) 時會忘掉它,下次按開啟重新詢問。
 - 只接受釘選的 rt-nas host key;`update_info[]` 帶 `sha256` 時下載後比對,不符不安裝。
 - NAS 人人可寫,所以 NAS 上的 version.json 必須帶發佈者的 Ed25519 簽章 (`rtnas.TRUSTED_RELEASE_KEYS`),
@@ -110,7 +112,7 @@ log 路徑 (`dv_updater.log`, 在 exe 同層) 與「開啟目前版本」。
   發佈端以 pcdic_skills 的 `upload_to_nas.py` 簽 (私鑰只在發佈者電腦,`python rtnas.py keygen`)。
 - `rtnas.py` 與 pcdic_skills 的同名檔逐字相同,改一份要同步另一份。
 
-## 工具選單: 啟動時先 GCS, 不通才 NAS (不打包進 exe)
+## 工具選單: 啟動時先 NAS, 不通才 GCS (不打包進 exe)
 
 編輯 `../dv_util_resource/setting.json`, commit 後發佈:
 
@@ -123,24 +125,24 @@ venv\Scripts\python.exe setting_menu.py publish --no-nas # 只更新 GCS
 `DVUtility/setting.json` (每項只留 GCS 網址字串; v20261123 以前只看得懂這種), 以及 NAS
 `/PC/DV_RT/DV_Utility/DVUtility/menu.json` (發佈者簽章 + nas_path, `rtnas.publish_release`)。
 
-DV_Utility 啟動時 (`setting_menu.load_menu`): GCS menu.json → 不通讀 NAS 那份並驗簽章 / 路徑 →
+DV_Utility 啟動時 (`setting_menu.load_menu`): NAS menu.json 並驗簽章 / 路徑 → 不通讀 GCS 那份 →
 都不通用上次成功讀到的 `~/PCDV/resource/setting.json` → (只在原始碼執行時) repo 內那份。
 改選單不必發 DV_Utility。
 
-### 雙來源: 預設 GCS, GCS 不通才改 NAS
+### 雙來源: 預設 NAS, NAS 不通才改 GCS
 
 每個工具的值可以是單一網址, 或同時列兩個來源:
 
 ```json
 "Tool A": "https://storage.googleapis.com/.../a_version.json",
-"Tool B": {"gcs": "https://storage.googleapis.com/.../b_version.json",
-           "nas": "sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/B/b_version.json"}
+"Tool B": {"nas": "sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/B/b_version.json",
+           "gcs": "https://storage.googleapis.com/.../b_version.json"}
 ```
 
-- 雙來源工具一律先讀 GCS 的 version.json; 讀不到 (連不上、逾時、HTTP 錯誤、內容壞) 才改讀 NAS 的
-  version.json, 之後 zip 也照 NAS manifest 從 NAS 下載。GCS 下載 zip 途中斷線也會整個改走 NAS 重來。
-- 狀態列顯示來源: 「下載中 (來源: GCS) ...」/「下載中 (來源: NAS) ...」, 版本列「當前版本 X (來源: GCS)」;
-  切換時顯示「GCS 無法連線, 改從公司 RT NAS 下載 …」。
-- GCS 能用時不需要 NAS 登入; 改走 NAS 時才需要 (沒存過就提示再按一次開啟並登入)。
-- 改走 NAS 後套用 NAS 的規則: 簽章、sha256、不降版。GCS 與 NAS 都連不上時, 開啟已安裝的版本。
+- 雙來源工具一律先讀 NAS 的 version.json (驗簽章); 讀不到 (沒存登入、5 秒內連不上、驗章失敗) 才改讀 GCS
+  的 version.json, 之後 zip 也照 GCS manifest 從 GCS 下載。NAS 下載 zip 途中斷線 / 被拒 / 漏檔也會整個改走 GCS 重來。
+- 狀態列顯示來源: 「下載中 (來源: NAS) ...」/「下載中 (來源: GCS) ...」, 版本列「當前版本 X (來源: NAS)」;
+  切換時顯示「公司 RT NAS 無法連線, 改從 GCS 下載 …」。
+- 沒存過 NAS 登入時第一次按開啟會詢問一次; 按取消之後直接用 GCS (見上方 `declined`)。
+- 讀 NAS 時套用 NAS 的規則: 簽章、sha256、不降版。NAS 與 GCS 都連不上時, 開啟已安裝的版本。
 - 兩邊須發佈同一版 (pcdic_skills / 各工具的 `upload_to_gcs.py` 已同時跑 `upload_to_nas`)。
