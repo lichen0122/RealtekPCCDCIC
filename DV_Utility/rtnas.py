@@ -38,6 +38,10 @@ CONNECT_TIMEOUT = 15  # seconds (publisher)
 # Clients try the NAS first and GCS when it fails: a user must not wait long for a NAS that
 # does not answer (owner 2026-12-03: 5 s, then GCS for the rest of the run).
 CLIENT_TIMEOUT = 5
+# Longest silence on an open SFTP channel before a read or write fails. The publisher's uploads
+# may stall a while; a client reading through connect_url gives up sooner and goes to GCS.
+READ_TIMEOUT = 60
+CLIENT_READ_TIMEOUT = 15
 
 # OpenSSH-style SHA256 fingerprints of the accepted host keys, per host. A host
 # not listed here, or a key that does not match, is refused (HostKeyError).
@@ -61,10 +65,11 @@ NAS_RELEASE_ROOT = "/PC/DV_RT/DV_Utility"
 # at once with RtnasError, without contacting the NAS or asking for a login.
 NAS_ENABLED = True
 
-# Set by connect_url when the NAS did not answer (network, timeout, host key): connect_url calls
-# in the next NAS_DOWN_SECONDS fail at once, so a run that fell back to GCS does not wait on the
-# NAS for every file; after that the NAS is tried again (the user may have connected the VPN).
-# A rejected login does not set it: the saved password is dropped instead (see connect_url).
+# Set when the NAS did not answer (network, timeout, host key) in connect_url, or a read from it
+# failed midway (timeout, dropped link): connect_url calls in the next NAS_DOWN_SECONDS fail at
+# once, so a run that fell back to GCS does not wait on the NAS for every file; after that the
+# NAS is tried again (the user may have connected the VPN). A rejected login does not set it:
+# the saved password is dropped instead (see connect_url). A missing file does not set it either.
 NAS_DOWN_SECONDS = 60
 _nas_down = None          # (reason, time.monotonic() when it was set) or None
 
@@ -409,7 +414,7 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
         except paramiko.AuthenticationException as e:
             raise AuthError(f"NAS login rejected for {username}") from e
         sftp = paramiko.SFTPClient.from_transport(transport)
-        sftp.get_channel().settimeout(60)
+        sftp.get_channel().settimeout(READ_TIMEOUT)
         return _Session(transport, sftp)
     except RtnasError:
         transport.close()
@@ -422,31 +427,48 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
 def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
     """Connect to the host named by *url* with the saved credentials (client side).
     Returns ``(session, remote_path)``; :class:`AuthError` if none are saved. When the NAS
-    does not answer, later calls in this process fail at once (see :func:`nas_down`)."""
-    global _nas_down
+    does not answer, later calls in this process fail at once (see :func:`nas_down`). Reads on
+    the session time out after CLIENT_READ_TIMEOUT seconds of silence."""
     if not NAS_ENABLED:
         raise RtnasError("the RT NAS source is turned off")
     host, port, path = parse_sftp_url(url)
-    creds = (store or CredentialStore()).load()
+    store = store or CredentialStore()
+    creds = store.load()
     if creds is None:
         raise AuthError("no saved RT NAS credentials")
     if nas_down() is not None:
         raise RtnasError(f"RT NAS skipped for now (earlier: {_nas_down[0]})")
     username, password = creds
     try:
-        return connect(host, port, username, password, timeout), path
+        session = connect(host, port, username, password, timeout)
     except AuthError:
         # The NAS rejected the saved password (e.g. the domain password changed): forget it, so
         # later reads in this and every next run go straight to GCS instead of sending the wrong
         # password again (repeated failures can lock the domain account). The GUI asks anew.
-        clear = getattr(store or CredentialStore(), "clear", None)
+        # Clear the store the password came from, not a fresh default one.
+        clear = getattr(store, "clear", None)
         if clear:
             clear()
         raise
     except RtnasError as e:
-        import time
-        _nas_down = (str(e) or type(e).__name__, time.monotonic())
+        _mark_nas_down(e)
         raise
+    _set_read_timeout(session, CLIENT_READ_TIMEOUT)
+    return session, path
+
+
+def _set_read_timeout(session, seconds):
+    """Shorten the read timeout of a real session's SFTP channel (an injected fake has none)."""
+    get_channel = getattr(getattr(session, "sftp", None), "get_channel", None)
+    channel = get_channel() if get_channel else None
+    if channel is not None:
+        channel.settimeout(seconds)
+
+
+def _mark_nas_down(e):
+    global _nas_down
+    import time
+    _nas_down = (str(e) or type(e).__name__, time.monotonic())
 
 
 def nas_down():
@@ -542,6 +564,9 @@ def _getfo(sftp, remote_path, f, progress_cb):
         err = _nas_read_error(e, remote_path)
         if err is e:
             raise
+        # The link failed midway (read timeout, dropped connection): skip the NAS for a while,
+        # like a connect that got no answer, so the next files go straight to GCS.
+        _mark_nas_down(err)
         raise err from e
 
 

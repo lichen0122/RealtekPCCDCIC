@@ -601,6 +601,62 @@ def test_nas_read_failures_become_rtnas_errors(tmp_path, exc):
 def test_missing_nas_file_stays_file_not_found(tmp_path):
     with pytest.raises(FileNotFoundError):
         rtnas.download_to_file(_Sftp(FileNotFoundError(2, "No such file")), "/PC/z.zip", tmp_path / "z")
+    assert rtnas.nas_down() is None
+
+
+def test_a_read_that_fails_midway_skips_the_nas_for_the_next_files(tmp_path):
+    import socket
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.download_to_file(_Sftp(socket.timeout("timed out")), "/PC/z.zip", tmp_path / "z")
+    assert rtnas.nas_down()
+    with pytest.raises(rtnas.RtnasError) as e:
+        rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=_Creds(),
+                          connect=lambda *a: pytest.fail("must not connect"))
+    assert "skipped" in str(e.value)
+
+
+def test_a_corrupt_nas_file_does_not_skip_the_nas():
+    with pytest.raises(rtnas.IntegrityError):
+        rtnas.fetch_bytes(_Sftp(), "/PC/x.json", expected_sha256="0" * 64)
+    assert rtnas.nas_down() is None
+
+
+def test_connect_url_shortens_the_read_timeout():
+    class Channel:
+        timeout = None
+
+        def settimeout(self, s):
+            self.timeout = s
+    channel = Channel()
+    session = rtnas._Session(object(), type("S", (), {"get_channel": lambda self: channel})())
+    got, path = rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=_Creds(),
+                                  connect=lambda *a: session)
+    assert got is session and path == "/PC/x.json"
+    assert channel.timeout == rtnas.CLIENT_READ_TIMEOUT < rtnas.READ_TIMEOUT
+
+
+def test_rejected_password_is_cleared_from_the_store_it_was_loaded_from(monkeypatch):
+    cleared = []
+
+    class Store:
+        def load(self):
+            return ("u", "old")
+
+        def clear(self):
+            cleared.append(self)
+    created = []
+
+    def default_store(*a, **k):
+        s = Store()
+        created.append(s)
+        return s
+    monkeypatch.setattr(rtnas, "CredentialStore", default_store)
+
+    def rejected(*a):
+        raise rtnas.AuthError("NAS login rejected")
+    with pytest.raises(rtnas.AuthError):
+        rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", connect=rejected)
+    assert len(created) == 1 and cleared == created
 
 
 def test_local_write_failure_is_not_a_nas_error(tmp_path, monkeypatch):
