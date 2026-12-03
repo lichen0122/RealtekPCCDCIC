@@ -3,6 +3,7 @@
 zip 先完整解壓到 staging (install dir 下的暫存目錄), 成功後才搬進正式目錄 —
 解壓中途失敗只丟 staging, 正式目錄的現有版本不受污染。
 """
+import errno
 import logging
 import os
 import shutil
@@ -163,7 +164,7 @@ def _promote(src, dst):
             _promote(os.path.join(src, name), os.path.join(dst, name))
         return
     try:
-        os.replace(src, dst)
+        _replace_file(src, dst)
     except PermissionError:
         # 執行中的 exe 不能覆寫但可以 rename — 舊檔讓位成 .bak 再放新檔,
         # 「使用者忘記關工具」因此不再直接失敗。rename 也失敗才交外層分類。
@@ -172,6 +173,34 @@ def _promote(src, dst):
         os.rename(dst, bak)
         shutil.move(src, dst)
         _remove_bak(bak)   # 真正執行中的 exe 刪不掉 → 留著, 下次更新再清
+
+
+_WINERROR_NOT_SAME_DEVICE = 17
+
+
+def _is_cross_volume(exc):
+    return (getattr(exc, 'winerror', None) == _WINERROR_NOT_SAME_DEVICE
+            or exc.errno == errno.EXDEV)
+
+
+def _replace_file(src, dst):
+    """Overwrite dst with src. os.replace cannot cross volumes (staging lives in ~/PCDV on C:,
+    a work_dir item such as visio_template may target D:/project/...): copy next to dst first,
+    then replace on dst's own volume, so dst is never left half-written."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or not _is_cross_volume(exc):
+            raise
+    tmp = dst + '.pcdv_new'
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        _remove_bak(tmp)
+        raise
+    os.remove(src)
 
 
 def _remove_bak(path):

@@ -221,3 +221,58 @@ def test_repair_plan_detects_vscode_default_install():
         exists=lambda p: p.endswith('Code.exe'))
 
     assert plan.vscode_available is True
+
+
+def _cross_volume_replace(monkeypatch, staging_root):
+    """os.replace from staging_root fails like Windows across volumes (WinError 17)."""
+    real_replace = os.replace
+    root = os.path.normcase(str(staging_root))
+
+    def fake(src, dst):
+        if os.path.normcase(str(src)).startswith(root):
+            err = OSError(18, 'The system cannot move the file to a different disk drive', src, None, dst)
+            err.winerror = 17
+            raise err
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(update_install.os, 'replace', fake)
+
+
+def test_install_overwrites_existing_file_on_another_volume(tmp_path, monkeypatch):
+    """work_dir on D: (visio_template -> D:/project/...) while staging is on C:: an existing
+    file must still be overwritten (2026-12-03 user report: WinError 17, kind=error)."""
+    staging_root = tmp_path / 'PCDV'
+    extract_dir = tmp_path / 'project' / 'register'
+    (extract_dir / 'visio_template').mkdir(parents=True)
+    target = extract_dir / 'visio_template' / 'AudioDataPathComponents.vsdx'
+    target.write_bytes(b'OLD')
+    (extract_dir / 'visio_template' / 'mine.vsdx').write_bytes(b'KEEP-ME')
+    zip_path = _zip_file(tmp_path, {'visio_template/AudioDataPathComponents.vsdx': b'NEW'})
+    _cross_volume_replace(monkeypatch, staging_root)
+
+    result = update_install.install_zip_staged(zip_path, str(extract_dir), str(staging_root))
+
+    assert result.ok and result.kind == 'ok'
+    assert target.read_bytes() == b'NEW'
+    assert (extract_dir / 'visio_template' / 'mine.vsdx').read_bytes() == b'KEEP-ME'
+    assert sorted(os.listdir(extract_dir / 'visio_template')) == [
+        'AudioDataPathComponents.vsdx', 'mine.vsdx']
+    assert os.listdir(staging_root) == []
+
+
+def test_install_cross_volume_locked_file_still_reports_locked(tmp_path, monkeypatch):
+    """Across volumes, a target held open (Visio has the .vsdx open) is still 'locked', no temp left."""
+    staging_root = tmp_path / 'PCDV'
+    extract_dir = tmp_path / 'project' / 'register'
+    (extract_dir / 'visio_template').mkdir(parents=True)
+    target = extract_dir / 'visio_template' / 'AudioDataPathComponents.vsdx'
+    target.write_bytes(b'OLD')
+    zip_path = _zip_file(tmp_path, {'visio_template/AudioDataPathComponents.vsdx': b'NEW'})
+    _cross_volume_replace(monkeypatch, staging_root)
+
+    with open(target, 'rb'):
+        result = update_install.install_zip_staged(zip_path, str(extract_dir), str(staging_root))
+
+    assert not result.ok and result.kind == 'locked'
+    assert os.listdir(extract_dir / 'visio_template') == ['AudioDataPathComponents.vsdx']
+    assert target.read_bytes() == b'OLD'
