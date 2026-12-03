@@ -343,8 +343,8 @@ def test_load_setting_reads_utf8(monkeypatch, tmp_path):
                    ensure_ascii=False).encode('utf-8'))
     inst.setting_file = str(setting_file)
     inst.nas_store = None
-    monkeypatch.setattr(dv_utility.setting_menu, "fetch_gcs_menu", lambda **k: (_ for _ in ()).throw(OSError("offline")))
-    monkeypatch.setattr(dv_utility.setting_menu, "fetch_nas_menu", lambda **k: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(dv_utility.setting_menu, "_gcs_doc", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(dv_utility.setting_menu, "_nas_doc", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
 
     setting = inst.load_setting()  # offline: the cached copy, read as UTF-8
 

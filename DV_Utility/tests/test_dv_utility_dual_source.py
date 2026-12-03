@@ -339,3 +339,64 @@ def test_release_label_names_the_source(tmp_path):
     inst.target = NAS
     inst.start()
     assert got[0] == '當前版本 2 (來源: NAS)'
+
+
+# -- the NAS has nothing newer: GCS is asked too (a skipped / failed NAS upload) -----------------
+
+def _installed(tmp_path, version):
+    (tmp_path / 'Tool').mkdir(exist_ok=True)
+    (tmp_path / 'Tool' / 'version.json').write_text(json.dumps({'version': version}))
+
+
+def test_nas_not_newer_takes_newer_release_from_gcs(tmp_path, monkeypatch):
+    inst, rec = _inst(tmp_path)
+    calls = _no_thread(monkeypatch)
+    _installed(tmp_path, '2026-12-01-000')
+    _nas_serves(monkeypatch, _manifest('2026-12-01-000', NAS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get',
+                        lambda url, timeout=None: _Resp(_manifest('2026-12-02-000', GCS_ZIP)))
+
+    inst.check_for_update()
+
+    assert inst.target == GCS and calls == ['download_file']
+    assert inst.update_required is True
+    assert inst.newest_version_info['version'] == '2026-12-02-000'
+    assert inst.extract_info[0][0] == GCS_ZIP
+
+
+def test_nas_not_newer_never_steps_back_to_older_gcs(tmp_path, monkeypatch):
+    inst, rec = _inst(tmp_path)
+    _no_thread(monkeypatch)
+    _installed(tmp_path, '2026-12-02-000')
+    _nas_serves(monkeypatch, _manifest('2026-12-02-000', NAS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get',
+                        lambda url, timeout=None: _Resp(_manifest('2026-12-01-000', GCS_ZIP)))
+
+    inst.check_for_update()
+
+    assert inst.target == NAS and inst.update_required is False
+    assert inst.newest_version_info['version'] == '2026-12-02-000'
+
+
+def test_nas_not_newer_and_gcs_down_keeps_the_nas_answer(tmp_path, monkeypatch):
+    inst, rec = _inst(tmp_path)
+    calls = _no_thread(monkeypatch)
+    _installed(tmp_path, '2026-12-02-000')
+    _nas_serves(monkeypatch, _manifest('2026-12-02-000', NAS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
+
+    inst.check_for_update()
+
+    assert inst.target == NAS and inst.update_required is False and calls == ['download_file']
+
+
+def test_nas_newer_than_installed_does_not_ask_gcs(tmp_path, monkeypatch):
+    inst, rec = _inst(tmp_path)
+    _no_thread(monkeypatch)
+    _installed(tmp_path, '2026-12-01-000')
+    _nas_serves(monkeypatch, _manifest('2026-12-02-000', NAS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get', lambda *a, **k: pytest.fail('GCS asked'))
+
+    inst.check_for_update()
+
+    assert inst.target == NAS and inst.update_required is True

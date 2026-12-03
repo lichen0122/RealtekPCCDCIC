@@ -5,7 +5,7 @@ the RT NAS, read by DV_Utility at every start (not bundled into the exe).
 
 At start DV_Utility reads the signed ``DVUtility/menu.json`` on the RT NAS (signed by the publisher,
 like every NAS manifest: the NAS is writable by anyone); when the NAS fails (no saved login, no
-answer within rtnas.CLIENT_TIMEOUT), the copy on GCS; when both fail,
+answer within rtnas.CLIENT_TIMEOUT) or GCS holds a menu published later, the copy on GCS; when both fail,
 the last menu it loaded (``~/PCDV/resource/setting.json``); from source, finally the repo file.
 A menu change therefore needs no DV_Utility release.
 
@@ -22,6 +22,8 @@ one-source string form; ``publish`` writes that file too, each entry reduced to 
 import json
 import os
 import tempfile
+import threading
+import time
 
 import rtnas
 
@@ -105,39 +107,78 @@ def check_menu(data):
 
 
 # ── reading the menu (DV_Utility at start) ───────────────────────────────────
-def fetch_gcs_menu(get=None):
-    """The menu from GCS (only the publisher can write the bucket, so no signature)."""
+_GCS_EXTRA_WAIT = 2     # seconds GCS may still take once the NAS has answered
+
+
+def _published(doc):
+    """When the publisher wrote this menu (UTC ISO, sorts as text); "" for menus older than the field."""
+    return str(doc.get("published") or "") if isinstance(doc, dict) else ""
+
+
+def _gcs_doc(get=None):
     import requests
     r = (get or requests.get)(GCS_MENU_URL, timeout=_GCS_TIMEOUT)
     r.raise_for_status()
     doc = json.loads(r.content.decode("utf-8"))
-    return check_menu(doc.get("menu") if isinstance(doc, dict) else None)
+    check_menu(doc.get("menu") if isinstance(doc, dict) else None)
+    return doc
+
+
+def _nas_doc(store=None, fetch=None):
+    raw = (fetch or rtnas.fetch_url)(NAS_MENU_URL, store=store)
+    doc = rtnas.verify_signed_json(raw, expected_path=NAS_MENU_PATH)
+    check_menu(doc.get("menu"))
+    return doc
+
+
+def fetch_gcs_menu(get=None):
+    """The menu from GCS (only the publisher can write the bucket, so no signature)."""
+    return _gcs_doc(get)["menu"]
 
 
 def fetch_nas_menu(store=None, fetch=None):
     """The menu from the RT NAS: the publisher's signature must verify and the signed nas_path
     must be menu.json's own path, or rtnas raises (no saved NAS login: rtnas.AuthError)."""
-    raw = (fetch or rtnas.fetch_url)(NAS_MENU_URL, store=store)
-    doc = rtnas.verify_signed_json(raw, expected_path=NAS_MENU_PATH)
-    return check_menu(doc.get("menu"))
+    return _nas_doc(store, fetch)["menu"]
 
 
 def load_menu(cache_path, store=None, get=None, fetch=None, fallback_path=None, log=None):
     """The tool menu and where it came from: the NAS, else GCS, else the last menu loaded
     (``cache_path``), else ``fallback_path`` (the repo file when run from source).
 
+    GCS is read alongside the NAS (so it adds no start-up time): a menu whose NAS publish was
+    skipped or failed still arrives, because a GCS menu published later than the NAS one wins.
     A menu read from GCS or the NAS replaces the cache, so the next start works offline too."""
     def note(msg, *args):
         if log:
             log(msg, *args)
 
-    for label, read in (("NAS", lambda: fetch_nas_menu(store=store, fetch=fetch)),
-                        ("GCS", lambda: fetch_gcs_menu(get=get))):
+    gcs_box = {}
+
+    def read_gcs():
         try:
-            menu = read()
-        except Exception as e:  # noqa: BLE001 - every failure means: try the next source
-            note("tool menu: %s failed: %s", label, e)
-            continue
+            gcs_box["doc"] = _gcs_doc(get)
+        except Exception as e:  # noqa: BLE001 - every failure means: use another source
+            gcs_box["error"] = e
+
+    worker = threading.Thread(target=read_gcs, daemon=True)  # daemon: never holds up exit
+    worker.start()
+    try:
+        nas = _nas_doc(store, fetch)
+    except Exception as e:  # noqa: BLE001
+        note("tool menu: NAS failed: %s", e)
+        nas = None
+    worker.join(None if nas is None else _GCS_EXTRA_WAIT)
+    gcs = gcs_box.get("doc")
+    if nas is None and gcs is None:
+        note("tool menu: GCS failed: %s", gcs_box.get("error", "no answer"))
+    if nas is not None and gcs is not None and _published(gcs) > _published(nas):
+        note("tool menu: GCS copy (%s) is newer than the NAS one (%s); using GCS",
+             _published(gcs), _published(nas) or "no date")
+        nas = None
+    picked = ("NAS", nas) if nas is not None else ("GCS", gcs) if gcs is not None else None
+    if picked:
+        label, menu = picked[0], picked[1]["menu"]
         try:
             tmp = f"{cache_path}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -179,7 +220,8 @@ def publish(path=SOURCE, *, upload_gcs=None, publish_nas=None, nas=True, log=pri
             blob.upload_from_string(data, content_type="application/json; charset=utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         doc = os.path.join(tmp, "menu.json")
-        body = json.dumps({"menu": menu}, ensure_ascii=False, indent=1)
+        body = json.dumps({"menu": menu, "published": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                          ensure_ascii=False, indent=1)
         with open(doc, "w", encoding="utf-8") as f:
             f.write(body)
         upload_gcs(MENU_OBJECT, body.encode("utf-8"))

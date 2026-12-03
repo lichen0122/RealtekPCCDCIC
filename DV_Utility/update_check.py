@@ -59,18 +59,30 @@ def fetch_gcs_manifest(get=None):
     return info
 
 
-def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None):
-    """先 NAS、不通才 GCS: 回傳 manifest dict, info["source"] = "NAS" 或 "GCS"。
+def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None, current=None):
+    """先 NAS、不通 (或沒有較新版) 才 GCS: 回傳 manifest dict, info["source"] = "NAS" 或 "GCS"。
 
     NAS 失敗時呼叫 on_fallback(exc) (可選, 供顯示 / log), 再讀 GCS。兩邊都失敗: NAS 是因為
     沒有 / 被拒的登入 (rtnas.AuthError) 就丟它 (主程式據此請使用者登入), 否則丟 GCS 的例外。
+
+    NAS 的版本不比 current 新 (current=None: 一律) 時也讀 GCS, GCS 較新就用 GCS — NAS 上傳
+    被略過 / 失敗的 release 仍會送到; GCS 較舊或不通則維持 NAS 的答案 (不退版)。
+    更新器 (dv_updater) 不傳 current, 因此與主程式提示的版本一致。
     """
     try:
-        return fetch_nas_manifest(store=store, fetch=fetch)
+        nas = fetch_nas_manifest(store=store, fetch=fetch)
     except Exception as e:
         nas_error = e
         if on_fallback:
             on_fallback(e)
+    else:
+        if current and is_newer(nas.get('version', ''), current):
+            return nas
+        try:
+            gcs = fetch_gcs_manifest(get=get)
+        except Exception:
+            return nas
+        return gcs if is_newer(gcs.get('version', ''), nas.get('version', '')) else nas
     try:
         return fetch_gcs_manifest(get=get)
     except Exception:
@@ -97,14 +109,14 @@ def fetch_nas_manifest(store=None, fetch=None):
 
 
 def check_for_update(current_version, store=None, fetch=None, get=None):
-    """讀 version.json (先 NAS、不通才 GCS) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
+    """讀 version.json (先 NAS、不通或 NAS 沒有較新版時讀 GCS) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
 
     GCS 也不通且未存 NAS 登入 / NAS 拒絕已存的密碼 -> 丟 rtnas.AuthError (主程式據此跳出登入視窗);
     其他錯誤 (兩邊都連不上 / 簽章不符 ...) 照常丟出。
     """
     if not _is_packaged():
         return None
-    info = fetch_manifest(store=store, fetch=fetch, get=get)
+    info = fetch_manifest(store=store, fetch=fetch, get=get, current=current_version)
     latest = info.get('version', '')
     if latest and is_newer(latest, current_version):
         return info

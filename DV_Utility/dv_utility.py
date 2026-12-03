@@ -1236,6 +1236,7 @@ class AutoUpdateGUI(QMainWindow):
         try:
             self._get_newest_version_any()
             self.get_current_version()
+            self._prefer_newer_gcs()
             self.get_extract_info()
 
             if ('version' in self.current_version_info and
@@ -1297,6 +1298,45 @@ class AutoUpdateGUI(QMainWindow):
 
     def update_progress(self, downloaded, total_length):
         self.signals.update_progress.emit(downloaded, total_length)
+
+    _MANIFEST_ATTRS = ('target', 'newest_version_info', 'target_directory', 'update_info',
+                       'current_version', 'exe_name', 'release_note', 'current_version_info')
+
+    def _prefer_newer_gcs(self):
+        """The NAS answered with nothing newer than the installed version: a release whose NAS
+        upload was skipped or failed is still on GCS, so ask GCS too. GCS wins only with a release
+        newer than both the installed one and the NAS offer (an offer never steps back)."""
+        installed = (getattr(self, 'current_version_info', None) or {}).get('version')
+        gcs = self._next_source_url()
+        if not (installed and rtnas.is_sftp_url(getattr(self, 'target', ''))
+                and gcs and not rtnas.is_sftp_url(gcs)):
+            return
+        nas_version = self.newest_version_info.get('version')
+        if rtnas.is_newer(nas_version, installed):
+            return
+        try:
+            r = requests.get(gcs, timeout=_HTTP_TIMEOUT)
+            r.raise_for_status()
+            gcs_version = json.loads(r.text).get('version')
+        except Exception as e:
+            log.info('check_for_update: GCS check failed (%s); the RT NAS answer stands', e)
+            return
+        if not (rtnas.is_newer(gcs_version, installed) and rtnas.is_newer(gcs_version, nas_version)):
+            return
+        log.warning('check_for_update: RT NAS has %s, GCS has newer %s; installing from GCS',
+                    nas_version, gcs_version)
+        saved = {k: getattr(self, k, None) for k in self._MANIFEST_ATTRS}
+        try:
+            self.target = gcs
+            self.get_newest_version()
+            self.get_current_version()
+        except Exception:
+            log.exception('check_for_update: reading the GCS manifest failed; the RT NAS answer stands')
+            for k, v in saved.items():
+                setattr(self, k, v)
+            nas = self._nas_source_url()
+            if nas and saved['newest_version_info']:
+                save_nas_manifest_cache(self.get_install_dir(), nas, saved['newest_version_info'])
 
     def _get_newest_version_any(self):
         """依序從各來源讀 manifest (先 NAS, 不通 / 未登入 / 驗章失敗才 GCS); 最後一個的例外照常丟出。"""

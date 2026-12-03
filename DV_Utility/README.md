@@ -62,7 +62,8 @@ manifest 時拒絕上傳。
 NAS 上已簽章的 `version.json` (簽章、`nas_path`、NAS 上的 `zip_url` 與 `sha256` 全部要對), 以使用者存好的
 NAS 登入下載 zip; 沒存登入、5 秒內連不上 (`rtnas.CLIENT_TIMEOUT`) 或內容不合格才改讀 GCS 的
 `DVUtility/version.json` (`zip_url` 必須在同一個 `DVUtility/` 目錄、帶 `sha256`)。NAS 的 zip 下載失敗
-(斷線 / sha256 不符) 也改從 GCS 重下。NAS 連不上後 60 秒內不再試 (`rtnas.NAS_DOWN_SECONDS`);
+(斷線 / sha256 不符) 也改從 GCS 重下。NAS 的版本不比目前新時也讀 GCS, GCS 較新就從 GCS 更新 (NAS 上傳被略過 /
+失敗的 release 仍會送到; GCS 較舊不退版)。NAS 連不上後 60 秒內不再試 (`rtnas.NAS_DOWN_SECONDS`);
 NAS 拒絕已存的密碼時忘掉它。兩邊都不通且沒存過 NAS 登入時, 主程式跳出 NAS 登入視窗。更新橫幅與更新視窗都顯示
 來源 (「來源: GCS」/「來源: NAS」)。`dv_updater.exe` 不信任命令列帶來的網址, 自己重讀 manifest。
 
@@ -121,6 +122,9 @@ venv\Scripts\python.exe setting_menu.py publish          # GCS + 已簽章的 NA
 venv\Scripts\python.exe setting_menu.py publish --no-nas # 只更新 GCS
 ```
 
+`publish` 在 menu.json 寫入 `published` (UTC)。啟動時 NAS 與 GCS 同時讀 (不增加啟動時間): GCS 那份的
+`published` 比 NAS 新 (例如 NAS 發佈失敗) 就用 GCS 的。
+
 `publish` 驗證後上傳 GCS `DVUtility/menu.json` (`{"menu": {...}}`)、舊版用的 GCS
 `DVUtility/setting.json` (每項只留 GCS 網址字串; v20261123 以前只看得懂這種), 以及 NAS
 `/PC/DV_RT/DV_Utility/DVUtility/menu.json` (發佈者簽章 + nas_path, `rtnas.publish_release`)。
@@ -141,6 +145,7 @@ DV_Utility 啟動時 (`setting_menu.load_menu`): NAS menu.json 並驗簽章 / �
 
 - 雙來源工具一律先讀 NAS 的 version.json (驗簽章); 讀不到 (沒存登入、5 秒內連不上、驗章失敗) 才改讀 GCS
   的 version.json, 之後 zip 也照 GCS manifest 從 GCS 下載。NAS 下載 zip 途中斷線 / 被拒 / 漏檔也會整個改走 GCS 重來。
+- NAS 的版本不比已安裝的新時, 也讀 GCS 的 version.json: GCS 比已安裝與 NAS 都新才改從 GCS 更新 (不退版)。
 - 狀態列顯示來源: 「下載中 (來源: NAS) ...」/「下載中 (來源: GCS) ...」, 版本列「當前版本 X (來源: NAS)」;
   切換時顯示「公司 RT NAS 無法連線, 改從 GCS 下載 …」。
 - 沒存過 NAS 登入時第一次按開啟會詢問一次; 按取消之後直接用 GCS (見上方 `declined`)。

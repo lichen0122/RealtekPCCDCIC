@@ -69,11 +69,36 @@ def _no_login(*a, **k):
     raise rtnas.AuthError('no saved RT NAS credentials')
 
 
-def test_signed_nas_manifest_is_used_first(monkeypatch):
+def test_signed_nas_manifest_newer_than_current_skips_gcs(monkeypatch):
     raw = _signed_nas(monkeypatch)
-    info = uc.fetch_manifest(fetch=lambda u, store=None: raw,
-                             get=lambda *a, **k: pytest.fail('GCS used while the NAS is up'))
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, current='v20261130',
+                             get=lambda *a, **k: pytest.fail('GCS used while the NAS has a newer release'))
     assert info['source'] == 'NAS' and info['zip_url'] == NAS_ZIP
+
+
+@pytest.mark.parametrize('current', [None, 'v20261201'])
+def test_nas_not_newer_takes_newer_gcs_release(monkeypatch, current):
+    raw = _signed_nas(monkeypatch)
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, current=current,
+                             get=lambda *a, **k: _Resp(_gcs_manifest(version='v20261203')))
+    assert info['source'] == 'GCS' and info['version'] == 'v20261203'
+
+
+@pytest.mark.parametrize('get', [lambda *a, **k: _Resp(_gcs_manifest(version='v20261130')),
+                                 lambda *a, **k: _Resp(_gcs_manifest()),
+                                 _gcs_down])
+def test_nas_answer_stands_when_gcs_older_same_or_down(monkeypatch, get):
+    raw = _signed_nas(monkeypatch)
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=get)
+    assert info['source'] == 'NAS' and info['version'] == 'v20261201'
+
+
+def test_check_for_update_offers_gcs_release_missing_on_nas(monkeypatch):
+    raw = _signed_nas(monkeypatch)
+    monkeypatch.setattr(uc, '_is_packaged', lambda: True)
+    info = uc.check_for_update('v20261201', fetch=lambda u, store=None: raw,
+                               get=lambda *a, **k: _Resp(_gcs_manifest(version='v20261203')))
+    assert info['source'] == 'GCS' and info['version'] == 'v20261203'
 
 
 @pytest.mark.parametrize('nas', [_nas_down, _no_login])

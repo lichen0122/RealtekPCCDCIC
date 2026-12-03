@@ -66,10 +66,8 @@ def test_nas_first_and_its_signature_is_checked(tmp_path, monkeypatch):
         seen["path"] = expected_path
         return json.loads(raw)
 
-    def gcs(*a, **k):
-        raise AssertionError("GCS must not be read when the NAS answers")
     monkeypatch.setattr(setting_menu.rtnas, "verify_signed_json", verify)
-    menu, src = setting_menu.load_menu(str(tmp_path / "c.json"), get=gcs,
+    menu, src = setting_menu.load_menu(str(tmp_path / "c.json"), get=lambda url, timeout: _Resp({"menu": {"Old": "https://x/v.json"}}),
                                        fetch=lambda url, store=None: json.dumps({"menu": MENU}).encode())
     assert (menu, src) == (MENU, "NAS") and seen["path"] == setting_menu.NAS_MENU_PATH
 
@@ -104,6 +102,48 @@ def test_a_bad_gcs_menu_falls_through(tmp_path):
     assert src == "repo"
 
 
+def _nas_menu(monkeypatch, doc):
+    monkeypatch.setattr(setting_menu.rtnas, "verify_signed_json", lambda raw, expected_path=None: json.loads(raw))
+    return lambda url, store=None: json.dumps(doc).encode()
+
+
+NEW = {"New": "https://storage.googleapis.com/realtek-pccdcic-dv/New/v.json"}
+
+
+@pytest.mark.parametrize("nas_doc", [{"menu": MENU}, {"menu": MENU, "published": "2026-12-01T00:00:00Z"}])
+def test_gcs_menu_published_after_the_nas_one_wins(tmp_path, monkeypatch, nas_doc):
+    menu, src = setting_menu.load_menu(
+        str(tmp_path / "c.json"), fetch=_nas_menu(monkeypatch, nas_doc),
+        get=lambda url, timeout: _Resp({"menu": NEW, "published": "2026-12-03T00:00:00Z"}))
+    assert (menu, src) == (NEW, "GCS")
+
+
+@pytest.mark.parametrize("gcs", [lambda url, timeout: _Resp({"menu": NEW, "published": "2026-12-01T00:00:00Z"}),
+                                 lambda url, timeout: _Resp({"menu": NEW}),
+                                 _fail])
+def test_nas_menu_stands_when_gcs_is_older_undated_or_down(tmp_path, monkeypatch, gcs):
+    menu, src = setting_menu.load_menu(
+        str(tmp_path / "c.json"), get=gcs,
+        fetch=_nas_menu(monkeypatch, {"menu": MENU, "published": "2026-12-02T00:00:00Z"}))
+    assert (menu, src) == (MENU, "NAS")
+
+
+def test_slow_gcs_does_not_hold_up_a_nas_answer(tmp_path, monkeypatch):
+    import threading
+    import time
+    release = threading.Event()
+
+    def slow(url, timeout):
+        release.wait(10)
+        return _Resp({"menu": NEW, "published": "2099-01-01T00:00:00Z"})
+    monkeypatch.setattr(setting_menu, "_GCS_EXTRA_WAIT", 0.2)
+    t0 = time.monotonic()
+    menu, src = setting_menu.load_menu(str(tmp_path / "c.json"), get=slow,
+                                       fetch=_nas_menu(monkeypatch, {"menu": MENU}))
+    release.set()
+    assert (menu, src) == (MENU, "NAS") and time.monotonic() - t0 < 2
+
+
 # ---------------------------------------------------------------- publishing
 def test_publish_writes_menu_legacy_and_signed_nas(tmp_path):
     src = _write(tmp_path, {**MENU, "Both": {"gcs": "https://g/b.json",
@@ -116,3 +156,4 @@ def test_publish_writes_menu_legacy_and_signed_nas(tmp_path):
     assert set(up["DVUtility/menu.json"]["menu"]) == {"Cue", "Both", "NasOnly"}
     assert up["DVUtility/setting.json"] == {"Cue": MENU["Cue"], "Both": "https://g/b.json"}  # strings only
     assert nas["plan"][0][1] == setting_menu.NAS_MENU_PATH and "Both" in nas["body"]["menu"]
+    assert nas["body"]["published"] == up["DVUtility/menu.json"]["published"] > "2026"
