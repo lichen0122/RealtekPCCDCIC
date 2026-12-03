@@ -61,10 +61,12 @@ NAS_RELEASE_ROOT = "/PC/DV_RT/DV_Utility"
 # at once with RtnasError, without contacting the NAS or asking for a login.
 NAS_ENABLED = True
 
-# Set by connect_url when the NAS did not answer (network, timeout, host key): every later
-# connect_url in this process fails at once, so a run that fell back to GCS does not wait on
-# the NAS again. A rejected login does not set it (the user may enter a new password).
-_nas_down = None
+# Set by connect_url when the NAS did not answer (network, timeout, host key): connect_url calls
+# in the next NAS_DOWN_SECONDS fail at once, so a run that fell back to GCS does not wait on the
+# NAS for every file; after that the NAS is tried again (the user may have connected the VPN).
+# A rejected login does not set it: the saved password is dropped instead (see connect_url).
+NAS_DOWN_SECONDS = 60
+_nas_down = None          # (reason, time.monotonic() when it was set) or None
 
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
 # fetched from the NAS trustworthy (spec §27.5). The private half lives only on
@@ -428,21 +430,35 @@ def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
     creds = (store or CredentialStore()).load()
     if creds is None:
         raise AuthError("no saved RT NAS credentials")
-    if _nas_down is not None:
-        raise RtnasError(f"RT NAS skipped for this run (earlier: {_nas_down})")
+    if nas_down() is not None:
+        raise RtnasError(f"RT NAS skipped for now (earlier: {_nas_down[0]})")
     username, password = creds
     try:
         return connect(host, port, username, password, timeout), path
     except AuthError:
+        # The NAS rejected the saved password (e.g. the domain password changed): forget it, so
+        # later reads in this and every next run go straight to GCS instead of sending the wrong
+        # password again (repeated failures can lock the domain account). The GUI asks anew.
+        clear = getattr(store or CredentialStore(), "clear", None)
+        if clear:
+            clear()
         raise
     except RtnasError as e:
-        _nas_down = str(e) or type(e).__name__
+        import time
+        _nas_down = (str(e) or type(e).__name__, time.monotonic())
         raise
 
 
 def nas_down():
-    """Why the NAS is skipped for the rest of this run, or None while it is still tried."""
-    return _nas_down
+    """Why the NAS is skipped right now, or None while it is tried."""
+    global _nas_down
+    if _nas_down is None:
+        return None
+    import time
+    if time.monotonic() - _nas_down[1] >= NAS_DOWN_SECONDS:
+        _nas_down = None
+        return None
+    return _nas_down[0]
 
 
 def reset_nas_down():
@@ -507,9 +523,48 @@ def _check_sha(actual, expected, what):
         raise IntegrityError(f"SHA-256 mismatch for {what}: got {actual}, want {expected}")
 
 
+def _nas_read_error(e, remote_path):
+    """A failure while reading from the NAS, as RtnasError: SFTP permission denied arrives as
+    PermissionError and a dropped link as EOFError / paramiko.SSHException, which callers would
+    otherwise take for a local disk problem or not fall back on. A missing file stays
+    FileNotFoundError (the publisher left it out)."""
+    if isinstance(e, FileNotFoundError):
+        return e
+    return RtnasError(f"reading {remote_path} from the RT NAS failed: {type(e).__name__}: {e}")
+
+
+def _getfo(sftp, remote_path, f, progress_cb):
+    try:
+        sftp.getfo(remote_path, f, callback=progress_cb)
+    except (RtnasError, _LocalWriteError):
+        raise
+    except Exception as e:  # noqa: BLE001 - every NAS-side failure becomes RtnasError
+        err = _nas_read_error(e, remote_path)
+        if err is e:
+            raise
+        raise err from e
+
+
+class _LocalWriteError(OSError):
+    """Writing the downloaded bytes to the local file failed (not a NAS problem)."""
+
+
+class _LocalFile:
+    """File wrapper for getfo: a write failure is tagged as local, so it is not taken for a NAS error."""
+
+    def __init__(self, f):
+        self._f = f
+
+    def write(self, data):
+        try:
+            return self._f.write(data)
+        except OSError as e:
+            raise _LocalWriteError(e.errno, str(e)) from e
+
+
 def fetch_bytes(sftp, remote_path, expected_sha256=None, progress_cb=None) -> bytes:
     buf = io.BytesIO()
-    sftp.getfo(remote_path, buf, callback=progress_cb)
+    _getfo(sftp, remote_path, buf, progress_cb)
     data = buf.getvalue()
     _check_sha(sha256_bytes(data), expected_sha256, remote_path)
     return data
@@ -520,7 +575,10 @@ def download_to_file(sftp, remote_path, dest, expected_sha256=None, progress_cb=
     dest = Path(dest)
     try:
         with open(dest, "wb") as f:
-            sftp.getfo(remote_path, f, callback=progress_cb)
+            try:
+                _getfo(sftp, remote_path, _LocalFile(f), progress_cb)
+            except _LocalWriteError as e:
+                raise OSError(e.errno, f"writing {dest} failed: {e}") from e
         _check_sha(sha256_file(dest), expected_sha256, remote_path)
     except Exception:
         try:

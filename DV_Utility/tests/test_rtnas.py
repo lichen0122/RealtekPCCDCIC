@@ -532,3 +532,93 @@ def test_rejected_login_does_not_skip_the_nas():
     with pytest.raises(rtnas.AuthError):
         rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=_Creds(), connect=rejected)
     assert rtnas.nas_down() is None
+
+
+def test_rejected_saved_password_is_forgotten():
+    class Store:
+        creds = ("u", "old")
+
+        def load(self):
+            return self.creds
+
+        def clear(self):
+            self.creds = None
+    store = Store()
+
+    def rejected(*a):
+        raise rtnas.AuthError("NAS login rejected")
+    with pytest.raises(rtnas.AuthError):
+        rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=store, connect=rejected)
+    assert store.creds is None
+    with pytest.raises(rtnas.AuthError):      # next read: no password sent again
+        rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=store,
+                          connect=lambda *a: pytest.fail("must not connect"))
+
+
+def test_nas_is_tried_again_after_the_skip_window(monkeypatch):
+    import time as _time
+    now = [1000.0]
+    monkeypatch.setattr(_time, "monotonic", lambda: now[0])
+    calls = []
+
+    def down(*a):
+        calls.append(a)
+        raise rtnas.RtnasError("timed out")
+    url = "sftp://rt-nas.realsil.com.cn/PC/x.json"
+    for _ in range(2):
+        with pytest.raises(rtnas.RtnasError):
+            rtnas.connect_url(url, store=_Creds(), connect=down)
+    assert len(calls) == 1
+    now[0] += rtnas.NAS_DOWN_SECONDS
+    assert rtnas.nas_down() is None
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.connect_url(url, store=_Creds(), connect=down)
+    assert len(calls) == 2
+
+
+class _Sftp:
+    def __init__(self, exc=None, payload=b"data"):
+        self.exc, self.payload = exc, payload
+
+    def getfo(self, path, f, callback=None):
+        if self.exc:
+            f.write(b"ha")
+            raise self.exc
+        f.write(self.payload)
+
+
+@pytest.mark.parametrize("exc", [PermissionError(13, "Permission denied"), EOFError(),
+                                 OSError("Socket is closed")])
+def test_nas_read_failures_become_rtnas_errors(tmp_path, exc):
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.fetch_bytes(_Sftp(exc), "/PC/x.json")
+    dest = tmp_path / "z.part"
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.download_to_file(_Sftp(exc), "/PC/z.zip", dest)
+    assert not dest.exists()
+
+
+def test_missing_nas_file_stays_file_not_found(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        rtnas.download_to_file(_Sftp(FileNotFoundError(2, "No such file")), "/PC/z.zip", tmp_path / "z")
+
+
+def test_local_write_failure_is_not_a_nas_error(tmp_path, monkeypatch):
+    class Full:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+        def write(self, data):
+            raise OSError(28, "No space left on device")
+    import builtins
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda p, m="r", *a, **k: Full() if m == "wb" else real_open(p, m, *a, **k))
+    with pytest.raises(OSError) as e:
+        rtnas.download_to_file(_Sftp(), "/PC/z.zip", tmp_path / "z")
+    assert not isinstance(e.value, rtnas.RtnasError)

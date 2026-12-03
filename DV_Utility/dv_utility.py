@@ -1483,7 +1483,8 @@ class AutoUpdateGUI(QMainWindow):
         except Exception as e:
             log.exception('download_file FAILED (下載或安裝過程發生例外)')
             self._discard_temp_zip(zip_path)
-            if not _missing_on_server(e, current_url) and self._restart_from_next_source(e):
+            if self._restart_from_next_source(e):
+                # NAS 斷線 / 讀取被拒 / 漏檔: 整個工具改從 GCS 重新檢查並下載
                 self._install_busy = False
                 return
             if _missing_on_server(e, current_url):
