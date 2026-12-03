@@ -34,7 +34,10 @@ from urllib.parse import quote, unquote, urlsplit
 NAS_HOST = "rt-nas.realsil.com.cn"
 NAS_PORT = 22
 DOMAIN_PREFIX = "rtdomain\\"
-CONNECT_TIMEOUT = 15  # seconds
+CONNECT_TIMEOUT = 15  # seconds (publisher)
+# Clients try the NAS first and GCS when it fails: a user must not wait long for a NAS that
+# does not answer (owner 2026-12-03: 5 s, then GCS for the rest of the run).
+CLIENT_TIMEOUT = 5
 
 # OpenSSH-style SHA256 fingerprints of the accepted host keys, per host. A host
 # not listed here, or a key that does not match, is refused (HostKeyError).
@@ -53,10 +56,15 @@ DEFAULT_CREDENTIAL_PATH = Path.home() / ".PCDV" / "rtnas" / "credential.json"
 GCS_RELEASE_PREFIX = "https://storage.googleapis.com/realtek-pccdcic-dv/"
 NAS_RELEASE_ROOT = "/PC/DV_RT/DV_Utility"
 
-# RT NAS on/off (owner 2026-12-01: releases go to GCS only). False: publish_release skips
-# the NAS and connect / connect_url fail at once with RtnasError, without contacting the NAS
-# or asking for a login. Set True to bring the NAS channel back.
-NAS_ENABLED = False
+# RT NAS on/off. True (owner 2026-12-03): clients read the NAS first and GCS when it fails;
+# releases publish to both. False: publish_release skips the NAS and connect / connect_url fail
+# at once with RtnasError, without contacting the NAS or asking for a login.
+NAS_ENABLED = True
+
+# Set by connect_url when the NAS did not answer (network, timeout, host key): every later
+# connect_url in this process fails at once, so a run that fell back to GCS does not wait on
+# the NAS again. A rejected login does not set it (the user may enter a new password).
+_nas_down = None
 
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
 # fetched from the NAS trustworthy (spec §27.5). The private half lives only on
@@ -409,17 +417,38 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
         raise RtnasError(f"SFTP connection to {host} failed: {e}") from e
 
 
-def connect_url(url, *, store=None, connect=connect, timeout=CONNECT_TIMEOUT):
-    """Connect to the host named by *url* with the saved credentials.
-    Returns ``(session, remote_path)``; :class:`AuthError` if none are saved."""
+def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
+    """Connect to the host named by *url* with the saved credentials (client side).
+    Returns ``(session, remote_path)``; :class:`AuthError` if none are saved. When the NAS
+    does not answer, later calls in this process fail at once (see :func:`nas_down`)."""
+    global _nas_down
     if not NAS_ENABLED:
         raise RtnasError("the RT NAS source is turned off")
     host, port, path = parse_sftp_url(url)
     creds = (store or CredentialStore()).load()
     if creds is None:
         raise AuthError("no saved RT NAS credentials")
+    if _nas_down is not None:
+        raise RtnasError(f"RT NAS skipped for this run (earlier: {_nas_down})")
     username, password = creds
-    return connect(host, port, username, password, timeout), path
+    try:
+        return connect(host, port, username, password, timeout), path
+    except AuthError:
+        raise
+    except RtnasError as e:
+        _nas_down = str(e) or type(e).__name__
+        raise
+
+
+def nas_down():
+    """Why the NAS is skipped for the rest of this run, or None while it is still tried."""
+    return _nas_down
+
+
+def reset_nas_down():
+    """Try the NAS again (after the user logged in, and in tests)."""
+    global _nas_down
+    _nas_down = None
 
 
 # ── remote operations (take an SFTP client) ──────────────────────────────────
@@ -503,7 +532,7 @@ def download_to_file(sftp, remote_path, dest, expected_sha256=None, progress_cb=
 
 
 def fetch_url(url, *, store=None, connect=connect, expected_sha256=None,
-              timeout=CONNECT_TIMEOUT) -> bytes:
+              timeout=CLIENT_TIMEOUT) -> bytes:
     """One-shot download of an ``sftp://`` URL with the saved credentials."""
     session, path = connect_url(url, store=store, connect=connect, timeout=timeout)
     with session as sftp:

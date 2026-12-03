@@ -3,17 +3,18 @@ the RT NAS, read by DV_Utility at every start (not bundled into the exe).
 
     edit dv_util_resource/setting.json  ->  commit/push  ->  python setting_menu.py publish
 
-At start DV_Utility reads ``DVUtility/menu.json`` from GCS; when GCS fails, the copy on the RT NAS
-(signed by the publisher, like every NAS manifest: the NAS is writable by anyone); when both fail,
+At start DV_Utility reads the signed ``DVUtility/menu.json`` on the RT NAS (signed by the publisher,
+like every NAS manifest: the NAS is writable by anyone); when the NAS fails (no saved login, no
+answer within rtnas.CLIENT_TIMEOUT), the copy on GCS; when both fail,
 the last menu it loaded (``~/PCDV/resource/setting.json``); from source, finally the repo file.
 A menu change therefore needs no DV_Utility release.
 
 menu.json is ``{"menu": {tool name: entry}}``. Each entry is where the tool's version manifest lives:
 
     "Tool A": "https://storage.googleapis.com/.../a_version.json"          one source (GCS or NAS)
-    "Tool B": {"gcs": "https://storage.googleapis.com/.../b_version.json",
-               "nas": "sftp://rt-nas.realsil.com.cn/.../b_version.json"}   both: GCS first, the RT NAS
-                                                                            only when GCS fails
+    "Tool B": {"nas": "sftp://rt-nas.realsil.com.cn/.../b_version.json",
+               "gcs": "https://storage.googleapis.com/.../b_version.json"}   both: the RT NAS first,
+                                                                            GCS when the NAS fails
 
 DV_Utility v20261123 and older read ``DVUtility/setting.json`` on GCS and understand only the
 one-source string form; ``publish`` writes that file too, each entry reduced to its GCS URL.
@@ -27,7 +28,7 @@ import rtnas
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.normpath(os.path.join(HERE, "..", "dv_util_resource", "setting.json"))
 
-SOURCE_KEYS = ("gcs", "nas")    # also the download order: GCS first, the NAS as fallback
+SOURCE_KEYS = ("nas", "gcs")    # also the download order: the NAS first, GCS as fallback (owner 2026-12-03)
 
 BUCKET = "realtek-pccdcic-dv"
 MENU_OBJECT = "DVUtility/menu.json"            # what DV_Utility reads (GCS and, signed, the NAS)
@@ -55,7 +56,7 @@ def _is_nas(url):
 def sources(entry):
     """The manifest URLs of one menu entry, in the order DV_Utility tries them.
 
-    A string is one source; a {"gcs": ..., "nas": ...} object is GCS first, then the NAS.
+    A string is one source; a {"nas": ..., "gcs": ...} object is the NAS first, then GCS.
     """
     if isinstance(entry, str):
         return [entry]
@@ -122,7 +123,7 @@ def fetch_nas_menu(store=None, fetch=None):
 
 
 def load_menu(cache_path, store=None, get=None, fetch=None, fallback_path=None, log=None):
-    """The tool menu and where it came from: GCS, else the NAS, else the last menu loaded
+    """The tool menu and where it came from: the NAS, else GCS, else the last menu loaded
     (``cache_path``), else ``fallback_path`` (the repo file when run from source).
 
     A menu read from GCS or the NAS replaces the cache, so the next start works offline too."""
@@ -130,8 +131,8 @@ def load_menu(cache_path, store=None, get=None, fetch=None, fallback_path=None, 
         if log:
             log(msg, *args)
 
-    for label, read in (("GCS", lambda: fetch_gcs_menu(get=get)),
-                        ("NAS", lambda: fetch_nas_menu(store=store, fetch=fetch))):
+    for label, read in (("NAS", lambda: fetch_nas_menu(store=store, fetch=fetch)),
+                        ("GCS", lambda: fetch_gcs_menu(get=get))):
         try:
             menu = read()
         except Exception as e:  # noqa: BLE001 - every failure means: try the next source
@@ -149,7 +150,7 @@ def load_menu(cache_path, store=None, get=None, fetch=None, fallback_path=None, 
         if path and os.path.isfile(path):
             with open(path, "rb") as f:
                 return check_menu(json.loads(f.read().decode("utf-8"))), label
-    raise RuntimeError("the tool menu could not be read from GCS or the RT NAS, and there is no "
+    raise RuntimeError("the tool menu could not be read from the RT NAS or GCS, and there is no "
                        "earlier copy on this PC")
 
 

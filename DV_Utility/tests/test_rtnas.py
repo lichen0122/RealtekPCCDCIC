@@ -17,7 +17,7 @@ import rtnas
 
 @pytest.fixture(autouse=True)
 def _nas_on(monkeypatch):
-    """The shipped default is NAS_ENABLED = False; these tests exercise the NAS channel itself."""
+    """These tests exercise the NAS channel itself, whatever the shipped NAS_ENABLED is."""
     monkeypatch.setattr(rtnas, "NAS_ENABLED", True)
 
 
@@ -487,3 +487,48 @@ def test_keygen_force_keeps_a_backup(monkeypatch, tmp_path):
     backups = list(tmp_path.glob("release_ed25519.key.bak*"))
     assert backups and backups[0].read_bytes() == b"old key"
 
+
+
+# ── client side: short timeout, skip the NAS for the rest of the run once it did not answer ──
+
+class _Creds:
+    def load(self):
+        return ("u", "p")
+
+
+def test_connect_url_uses_the_short_client_timeout():
+    seen = []
+
+    def fake_connect(host, port, user, password, timeout):
+        seen.append(timeout)
+        return object()
+    rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=_Creds(), connect=fake_connect)
+    assert seen == [rtnas.CLIENT_TIMEOUT] and rtnas.CLIENT_TIMEOUT <= 5
+
+
+def test_unreachable_nas_is_skipped_for_the_rest_of_the_run():
+    calls = []
+
+    def down(*a):
+        calls.append(a)
+        raise rtnas.RtnasError("cannot reach rt-nas: timed out")
+    url = "sftp://rt-nas.realsil.com.cn/PC/x.json"
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.connect_url(url, store=_Creds(), connect=down)
+    assert rtnas.nas_down()
+    with pytest.raises(rtnas.RtnasError) as e:
+        rtnas.connect_url(url, store=_Creds(), connect=down)
+    assert len(calls) == 1 and "skipped" in str(e.value)
+    assert not isinstance(e.value, rtnas.AuthError)
+    rtnas.reset_nas_down()
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.connect_url(url, store=_Creds(), connect=down)
+    assert len(calls) == 2
+
+
+def test_rejected_login_does_not_skip_the_nas():
+    def rejected(*a):
+        raise rtnas.AuthError("NAS login rejected")
+    with pytest.raises(rtnas.AuthError):
+        rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=_Creds(), connect=rejected)
+    assert rtnas.nas_down() is None

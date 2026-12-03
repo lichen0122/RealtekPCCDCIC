@@ -271,6 +271,22 @@ def load_nas_manifest_cache(install_dir, target):
         return None
 
 
+_NAS_DECLINED = rtnas.DEFAULT_CREDENTIAL_PATH.parent / 'declined'
+
+
+def nas_login_declined():
+    """使用者曾在「工具改從公司 RT NAS 下載」的登入視窗按取消: 之後不再詢問, 直接用 GCS。"""
+    return _NAS_DECLINED.is_file()
+
+
+def mark_nas_login_declined():
+    try:
+        _NAS_DECLINED.parent.mkdir(parents=True, exist_ok=True)
+        _NAS_DECLINED.write_text('declined\n', encoding='utf-8')
+    except OSError:
+        log.exception('mark_nas_login_declined failed (%s)', _NAS_DECLINED)
+
+
 def check_nas_login(host, port, user, password):
     """實際連一次 NAS 驗證帳密 (2~5 秒, 須在背景 thread 呼叫)。
     回傳 None = 成功, 'auth' = 帳密錯誤, 其他字串 = 無法連線的原因。"""
@@ -1055,7 +1071,7 @@ class AutoUpdateGUI(QMainWindow):
             log.exception('start_update: failed to write tool history %s', self.tool_history_file)
 
         log.info('start_update: tool=%s', self.tool_history)
-        # 工具可同時列 GCS 與 NAS: 先走 GCS, GCS 不通才改 NAS (check_for_update 內切換)
+        # 工具可同時列 NAS 與 GCS: 先走公司 RT NAS, NAS 不通才改 GCS (check_for_update 內切換)
         self.sources = setting_menu.sources(self.setting[self.choose_tool.currentText()])
         self.target = self.sources[0]
         self.ensure_work_dir()
@@ -1070,9 +1086,19 @@ class AutoUpdateGUI(QMainWindow):
             self.work_dir = self.choose_work_dir.currentText()
 
         if self.check_work_dir():
-            if self.needs_nas_login() and not self.prompt_nas_login():
-                log.info('ensure_work_dir: RT NAS login cancelled; not updating')
-                return
+            if self.needs_nas_login():
+                fallback = self._next_source_url()
+                if fallback is None:
+                    if not self.prompt_nas_login():
+                        log.info('ensure_work_dir: RT NAS login cancelled; not updating')
+                        return
+                elif nas_login_declined():
+                    log.info('ensure_work_dir: no RT NAS login (declined earlier); using %s', fallback)
+                    self.target = fallback
+                elif not self.prompt_nas_login(intro=self._FIRST_LOGIN_INTRO):
+                    log.info('ensure_work_dir: RT NAS login declined; GCS from now on (%s)', fallback)
+                    mark_nas_login_declined()
+                    self.target = fallback
             threading.Thread(target=self.check_for_update, daemon=True).start()
 
     # ------------------------------------------------------------------ #
@@ -1101,25 +1127,41 @@ class AutoUpdateGUI(QMainWindow):
         """目前工具的識別: 第一個來源的網址 (GCS+NAS 雙來源工具改走 NAS 後, self.target 會變)。"""
         return (getattr(self, 'sources', None) or [getattr(self, 'target', '')])[0]
 
-    def _nas_fallback_url(self):
-        """目前走 GCS、且此工具另有 NAS 來源時, 回傳 NAS 的 manifest 網址; 否則 None。"""
-        target = getattr(self, 'target', '')
-        if rtnas.is_sftp_url(target):
-            return None
-        for url in getattr(self, 'sources', None) or []:
+    _FIRST_LOGIN_INTRO = "工具改從公司 RT NAS 下載 (按取消則改用 GCS, 之後不再詢問)"
+
+    def _nas_source_url(self):
+        """此工具在 NAS 上的 manifest 網址 (沒有 NAS 來源回 None); 也是離線開啟已安裝版本的 cache 鍵。"""
+        for url in getattr(self, 'sources', None) or [getattr(self, 'target', '')]:
             if rtnas.is_sftp_url(url):
                 return url
         return None
 
-    def _switch_to_nas(self, reason):
-        """背景 thread: GCS 不通 → 此工具改從 NAS 下載。沒有 NAS 來源回 False。"""
-        nas = self._nas_fallback_url()
-        if not nas:
+    def _next_source_url(self):
+        """目前來源之後的下一個來源 (NAS 之後是 GCS); 已是最後一個回 None。"""
+        sources = getattr(self, 'sources', None) or []
+        target = getattr(self, 'target', '')
+        if target not in sources:
+            return None
+        i = sources.index(target)
+        return sources[i + 1] if i + 1 < len(sources) else None
+
+    def _switch_source(self, reason):
+        """背景 thread: 目前來源失敗 → 此工具改走下一個來源 (NAS 不通改 GCS)。沒有下一個回 False。
+        NAS 拒絕已存的密碼 (例如公司改密碼): 忘掉它, 下次點選開啟時重新詢問。"""
+        nxt = self._next_source_url()
+        if not nxt:
             return False
-        log.warning('GCS failed for %s (%s); switching to RT NAS %s', self.target, reason, nas)
-        self.target = nas
-        self.signals.update_status.emit("GCS 無法連線, 改從公司 RT NAS 下載 …")
-        self.signals.set_busy.emit(True)
+        was = setting_menu.source_label(self.target)
+        log.warning('%s failed for %s (%r); switching to %s', was, self.target, reason, nxt)
+        if isinstance(reason, rtnas.AuthError) and self.nas_store.load() is not None:
+            log.error('RT NAS login rejected; forgetting saved credentials')
+            self.nas_store.clear()
+        self.target = nxt
+        if rtnas.is_sftp_url(nxt):
+            self.signals.update_status.emit("GCS 無法連線, 改從公司 RT NAS 下載 …")
+            self.signals.set_busy.emit(True)
+        else:
+            self.signals.update_status.emit("公司 RT NAS 無法連線, 改從 GCS 下載 …")
         return True
 
     def _remember_nas_url(self, url):
@@ -1147,13 +1189,14 @@ class AutoUpdateGUI(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return False
         self.nas_store.save(dlg.username, dlg.password)
+        rtnas.reset_nas_down()      # the login just reached the NAS: try it again this run
         log.info('prompt_nas_login: saved RT NAS login for %s', dlg.username)
         return True
 
     def _open_installed_nas_tool(self):
         """連不上 NAS (不在公司內網): 若此工具已安裝, 直接開啟已安裝的版本 (不更新)。
         安裝資訊來自上次成功連線時存下的 manifest; 沒有記錄或執行檔不在就回傳 False。"""
-        cached = load_nas_manifest_cache(self.get_install_dir(), getattr(self, 'target', ''))
+        cached = load_nas_manifest_cache(self.get_install_dir(), self._nas_source_url() or '')
         if not cached or not cached.get('target_directory') or not cached.get('exe_name'):
             return False
         self.target_directory = self.get_install_dir() + "/" + cached['target_directory']
@@ -1173,7 +1216,7 @@ class AutoUpdateGUI(QMainWindow):
 
     def _unreachable_where(self):
         if len(getattr(self, 'sources', None) or []) > 1:
-            return "GCS 與公司 RT NAS 都無法連線"
+            return "公司 RT NAS 與 GCS 都無法連線"
         return "無法連線公司 RT NAS"
 
     def _nas_auth_failed(self):
@@ -1191,7 +1234,7 @@ class AutoUpdateGUI(QMainWindow):
             self.signals.set_busy.emit(True)
 
         try:
-            self._get_newest_version_or_nas()
+            self._get_newest_version_any()
             self.get_current_version()
             self.get_extract_info()
 
@@ -1229,13 +1272,14 @@ class AutoUpdateGUI(QMainWindow):
             self.signals.set_btn_enabled.emit(True)
         except rtnas.RtnasError:
             log.exception('check_for_update: RT NAS unreachable (target=%s)', getattr(self, 'target', '?'))
-            if not self._open_installed_nas_tool():
-                self.signals.update_status.emit(
-                    _NAS_UNREACHABLE if len(getattr(self, 'sources', None) or []) < 2 else
-                    "GCS 與公司 RT NAS 都無法連線, 請確認已連上公司網路或 VPN 後再試")
-                self.signals.set_btn_enabled.emit(True)
+            self._unreachable()
         except Exception as e:
             log.exception('check_for_update FAILED (target=%s)', getattr(self, 'target', '?'))
+            if (isinstance(e, requests.RequestException) and not _missing_on_server(e, self.target)
+                    and self._nas_source_url()):
+                # NAS 與 GCS 都連不上: 已安裝就直接開啟 (與 NAS-only 工具離線時相同)
+                self._unreachable()
+                return
             if _missing_on_server(e, getattr(self, 'target', '')):
                 msg = "檢查更新失敗: 伺服器上的版本檔不存在, 請通知工具維護者"
             else:
@@ -1243,17 +1287,26 @@ class AutoUpdateGUI(QMainWindow):
             self.signals.update_status.emit(_with_log(msg))
             self.signals.set_btn_enabled.emit(True)
 
+    def _unreachable(self):
+        """所有來源都連不上: 開啟已安裝的版本, 沒有就請使用者確認網路。"""
+        if not self._open_installed_nas_tool():
+            self.signals.update_status.emit(
+                _NAS_UNREACHABLE if len(getattr(self, 'sources', None) or []) < 2 else
+                "公司 RT NAS 與 GCS 都無法連線, 請確認已連上公司網路或 VPN 後再試")
+            self.signals.set_btn_enabled.emit(True)
+
     def update_progress(self, downloaded, total_length):
         self.signals.update_progress.emit(downloaded, total_length)
 
-    def _get_newest_version_or_nas(self):
-        """先從目前來源 (GCS) 讀 manifest; 失敗且此工具另有 NAS 來源 → 改讀 NAS 的。"""
-        try:
-            self.get_newest_version()
-        except Exception as e:
-            if not self._switch_to_nas(e):
-                raise
-            self.get_newest_version()
+    def _get_newest_version_any(self):
+        """依序從各來源讀 manifest (先 NAS, 不通 / 未登入 / 驗章失敗才 GCS); 最後一個的例外照常丟出。"""
+        while True:
+            try:
+                self.get_newest_version()
+                return
+            except Exception as e:
+                if isinstance(e, PermissionError) or not self._switch_source(e):
+                    raise
 
     def get_newest_version(self):
         log.info('get_newest_version: fetching %s', self.target)
@@ -1273,9 +1326,9 @@ class AutoUpdateGUI(QMainWindow):
             r = requests.get(self.target, timeout=_HTTP_TIMEOUT)
             r.raise_for_status()
             self.newest_version_info = json.loads(r.text)
-            nas = self._nas_fallback_url()
+            nas = self._nas_source_url()
             if nas:
-                # GCS+NAS 雙來源: 之後 GCS 與 NAS 都連不上時, 仍可開啟已安裝的版本
+                # NAS+GCS 雙來源: 之後 NAS 與 GCS 都連不上時, 仍可開啟已安裝的版本
                 save_nas_manifest_cache(self.get_install_dir(), nas, self.newest_version_info)
         self.target_directory    = self.get_install_dir() + "/" + self.newest_version_info["target_directory"]
         self.update_info         = self.newest_version_info['update_info']
@@ -1403,14 +1456,18 @@ class AutoUpdateGUI(QMainWindow):
                         failure = res
                 else:
                     log.info('download_file: skip %s (already present / no update needed)', url)
-        except rtnas.AuthError:
+        except rtnas.AuthError as e:
             self._discard_temp_zip(zip_path)
             self._install_busy = False
-            self._nas_auth_failed()
+            if not self._restart_from_next_source(e):
+                self._nas_auth_failed()
             return
-        except rtnas.IntegrityError:
+        except rtnas.IntegrityError as e:
             log.exception('download_file: SHA-256 mismatch — not installing')
             self._discard_temp_zip(zip_path)
+            if self._restart_from_next_source(e):
+                self._install_busy = False
+                return
             self.signals.update_status.emit("下載的檔案驗證失敗 (內容與發佈版本不符), 未安裝。請稍後再試或通知工具維護者")
             self.signals.set_btn_enabled.emit(True)
             self._install_busy = False
@@ -1426,11 +1483,8 @@ class AutoUpdateGUI(QMainWindow):
         except Exception as e:
             log.exception('download_file FAILED (下載或安裝過程發生例外)')
             self._discard_temp_zip(zip_path)
-            if (isinstance(e, requests.RequestException) and not rtnas.is_sftp_url(current_url)
-                    and self._switch_to_nas(e)):
-                # GCS 下載途中斷線: 整個工具改從 NAS 重新檢查並下載 (版本以 NAS manifest 為準)
+            if not _missing_on_server(e, current_url) and self._restart_from_next_source(e):
                 self._install_busy = False
-                threading.Thread(target=self.check_for_update, daemon=True).start()
                 return
             if _missing_on_server(e, current_url):
                 msg = "下載失敗: 伺服器上的發佈檔不存在, 請通知工具維護者"
@@ -1456,6 +1510,14 @@ class AutoUpdateGUI(QMainWindow):
                     update_install.FAIL_MESSAGES.get(failure.kind,
                                                      update_install.FAIL_MESSAGES['error']))
                 self.signals.set_btn_enabled.emit(True)
+
+    def _restart_from_next_source(self, reason):
+        """背景 thread: 下載途中目前來源失敗 (NAS 斷線 / 驗章不符) → 整個工具改從下一個來源
+        (GCS) 重新檢查並下載 (版本以該來源的 manifest 為準)。沒有下一個來源回 False。"""
+        if not self._switch_source(reason):
+            return False
+        threading.Thread(target=self.check_for_update, daemon=True).start()
+        return True
 
     def _fetch_to_file(self, url, zip_path, zip_file_name):
         """下載 url 到 zip_path, 回傳 bytes 數。sftp:// 走 RT NAS, 其餘走 requests;

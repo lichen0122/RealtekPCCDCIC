@@ -1,8 +1,8 @@
 """DV_Utility 更新器 (半自動一鍵更新的 helper)。
 
 由 DV_Utility.exe 在使用者按下「一鍵更新並重啟」後啟動; 主程式隨即退出。
-本程式負責: 自己讀 version.json (不信任命令列帶來的網址; 先 GCS, GCS 不通才讀公司 RT NAS
-上已簽章的那份) -> 從同一來源下載新版 zip 並驗 sha256 (GCS 下載失敗也改走 NAS)
+本程式負責: 自己讀 version.json (不信任命令列帶來的網址; 先讀公司 RT NAS 上已簽章的那份,
+NAS 不通才讀 GCS) -> 從同一來源下載新版 zip 並驗 sha256 (NAS 下載失敗也改走 GCS)
 -> 解壓出新 DV_Utility.exe
 -> 待舊檔解鎖後就地替換 (舊檔改 .bak) -> 啟動新版 -> 結束。
 
@@ -169,11 +169,11 @@ def _remove_quiet(*paths):
 
 
 def run_update(target, status, progress, *, fetch_manifest=None, download=None,
-               fetch_nas_manifest=None):
+               fetch_gcs_manifest=None):
     """執行一次更新; 成功回新版本字串, 失敗丟例外 (呼叫端負責顯示並重啟舊版)。
 
-    先 GCS、不通才 NAS (update_check.fetch_manifest); GCS 的 zip 下載失敗 (斷線 / sha256 不符)
-    時改讀 NAS 的 version.json 從 NAS 重下一次。
+    先 NAS、不通才 GCS (update_check.fetch_manifest); NAS 的 zip 下載失敗 (斷線 / sha256 不符)
+    時改讀 GCS 的 version.json 從 GCS 重下一次。
 
     status(text): 不確定時長的階段; progress(done, total): 下載進度。
     失敗時清掉暫存; 若 swap 途中 target 被騰空, 盡力從 .bak 還原, 確保使用者仍有 app 可開。
@@ -185,27 +185,27 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
     try:
         status('讀取版本資訊 …')
 
-        def _gcs_failed(e):
-            _log(target, f'GCS manifest failed: {e!r}; trying RT NAS')
-            status('GCS 無法連線, 改從公司 RT NAS 讀取版本資訊 …')
+        def _nas_failed(e):
+            _log(target, f'RT NAS manifest failed: {e!r}; trying GCS')
+            status('公司 RT NAS 無法連線, 改從 GCS 讀取版本資訊 …')
 
-        info = (fetch_manifest or update_check.fetch_manifest)(on_fallback=_gcs_failed)
+        info = (fetch_manifest or update_check.fetch_manifest)(on_fallback=_nas_failed)
         version = info.get('version', '')
         _log(target, f'manifest OK ({source_label(info)}): {version} {info.get("zip_url")}')
         status(f'下載中 (來源: {source_label(info)}) … ({version})')
         try:
             (download or download_zip)(info, part, progress_cb=progress)
-        except (requests.RequestException, rtnas.IntegrityError) as e:
-            if source_label(info) != 'GCS':
+        except (rtnas.RtnasError, OSError, requests.RequestException) as e:
+            if source_label(info) != 'NAS' or isinstance(e, PermissionError):
                 raise
-            # GCS 下載途中斷線或內容不符: 改讀 NAS 已簽章的 version.json, 從 NAS 重下
-            _log(target, f'GCS download failed: {e!r}; trying RT NAS')
+            # NAS 下載途中斷線或內容不符 (IntegrityError 也是 RtnasError): 改讀 GCS 的 version.json, 從 GCS 重下
+            _log(target, f'RT NAS download failed: {e!r}; trying GCS')
             _remove_quiet(part)
-            status('GCS 下載失敗, 改從公司 RT NAS 下載 …')
-            info = (fetch_nas_manifest or update_check.fetch_nas_manifest)()
+            status('公司 RT NAS 下載失敗, 改從 GCS 下載 …')
+            info = (fetch_gcs_manifest or update_check.fetch_gcs_manifest)()
             version = info.get('version', '')
-            _log(target, f'manifest OK (NAS): {version} {info.get("zip_url")}')
-            status(f'下載中 (來源: NAS) … ({version})')
+            _log(target, f'manifest OK (GCS): {version} {info.get("zip_url")}')
+            status(f'下載中 (來源: GCS) … ({version})')
             (download or download_zip)(info, part, progress_cb=progress)
         status('安裝中 …')
         extract_main_exe(part, new_exe)

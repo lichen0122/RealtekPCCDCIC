@@ -1,4 +1,4 @@
-"""GCS + RT NAS dual-source tools: GCS first, the NAS only when GCS fails; the source is shown.
+"""RT NAS + GCS dual-source tools: the NAS first, GCS only when the NAS fails; the source is shown.
 
 setting.json value {"gcs": https manifest, "nas": sftp manifest}. No network: requests.get and
 rtnas.fetch_url / verify_signed_json are replaced.
@@ -123,40 +123,61 @@ def test_menu_rejects_bad_pairs(tmp_path, entry):
         setting_menu.validate(_write(tmp_path, {'t': entry}))
 
 
-def test_sources_order_is_gcs_then_nas():
-    assert setting_menu.sources({'nas': NAS, 'gcs': GCS}) == [GCS, NAS]
+def test_sources_order_is_nas_then_gcs():
+    assert setting_menu.sources({'gcs': GCS, 'nas': NAS}) == [NAS, GCS]
     assert setting_menu.sources(GCS) == [GCS]
     assert setting_menu.source_label(GCS) == 'GCS' and setting_menu.source_label(NAS) == 'NAS'
 
 
 # -- manifest ------------------------------------------------------------------------------------
 
-def test_gcs_reachable_never_touches_the_nas(tmp_path, monkeypatch):
+def _nas_down(monkeypatch, exc=None):
+    monkeypatch.setattr(dv_utility.rtnas, 'fetch_url',
+                        _raise(exc or rtnas.RtnasError('cannot reach rt-nas: timed out')))
+
+
+def test_nas_reachable_never_touches_gcs(tmp_path, monkeypatch):
     inst, rec = _inst(tmp_path)
     calls = _no_thread(monkeypatch)
-    monkeypatch.setattr(dv_utility.requests, 'get',
-                        lambda url, timeout=None: _Resp(_manifest('2', GCS_ZIP)))
-    monkeypatch.setattr(dv_utility.rtnas, 'fetch_url', lambda *a, **k: pytest.fail('NAS used while GCS is up'))
-
-    inst.check_for_update()
-
-    assert inst.target == GCS and calls == ['download_file']
-    assert not any('RT NAS' in s for s in rec['status'])
-    # a later GCS + NAS outage can still open the installed tool
-    assert dv_utility.load_nas_manifest_cache(str(tmp_path), NAS)['exe_name'] == 'app/app.exe'
-
-
-def test_gcs_down_switches_to_nas_and_says_so(tmp_path, monkeypatch):
-    inst, rec = _inst(tmp_path)
-    calls = _no_thread(monkeypatch)
-    monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
     _nas_serves(monkeypatch, _manifest('2', NAS_ZIP))
+    monkeypatch.setattr(dv_utility.requests, 'get', lambda *a, **k: pytest.fail('GCS used while the NAS is up'))
 
     inst.check_for_update()
 
     assert inst.target == NAS and calls == ['download_file']
-    assert any('改從公司 RT NAS' in s for s in rec['status'])
+    assert not any('改從 GCS' in s for s in rec['status'])
     assert inst.extract_info[0][0] == NAS_ZIP
+    assert dv_utility.load_nas_manifest_cache(str(tmp_path), NAS)['exe_name'] == 'app/app.exe'
+
+
+@pytest.mark.parametrize('exc', [rtnas.RtnasError('timed out'), rtnas.AuthError('no saved login'),
+                                 rtnas.IntegrityError('manifest is not signed')])
+def test_nas_failure_switches_to_gcs_and_says_so(tmp_path, monkeypatch, exc):
+    inst, rec = _inst(tmp_path)
+    calls = _no_thread(monkeypatch)
+    _nas_down(monkeypatch, exc)
+    monkeypatch.setattr(dv_utility.requests, 'get',
+                        lambda url, timeout=None: _Resp(_manifest('2', GCS_ZIP)))
+
+    inst.check_for_update()
+
+    assert inst.target == GCS and calls == ['download_file']
+    assert any('公司 RT NAS 無法連線, 改從 GCS' in s for s in rec['status'])
+    assert inst.extract_info[0][0] == GCS_ZIP
+    # a later NAS + GCS outage can still open the installed tool
+    assert dv_utility.load_nas_manifest_cache(str(tmp_path), NAS)['exe_name'] == 'app/app.exe'
+
+
+def test_rejected_saved_password_is_forgotten_on_fallback(tmp_path, monkeypatch):
+    inst, _ = _inst(tmp_path)
+    _no_thread(monkeypatch)
+    _nas_down(monkeypatch, rtnas.AuthError('NAS login rejected'))
+    monkeypatch.setattr(dv_utility.requests, 'get',
+                        lambda url, timeout=None: _Resp(_manifest('2', GCS_ZIP)))
+
+    inst.check_for_update()
+
+    assert inst.target == GCS and inst.nas_store.load() is None
 
 
 def test_gcs_only_tool_does_not_fall_back(tmp_path, monkeypatch):
@@ -173,49 +194,62 @@ def test_gcs_only_tool_does_not_fall_back(tmp_path, monkeypatch):
 
 def test_both_down_opens_the_installed_tool(tmp_path, monkeypatch):
     inst, rec = _inst(tmp_path)
-    dv_utility.save_nas_manifest_cache(str(tmp_path), NAS, _manifest('1', GCS_ZIP))
+    dv_utility.save_nas_manifest_cache(str(tmp_path), NAS, _manifest('1', NAS_ZIP))
     (tmp_path / 'Tool' / 'app').mkdir(parents=True)
     (tmp_path / 'Tool' / 'app' / 'app.exe').write_bytes(b'MZ')
     (tmp_path / 'Tool' / 'version.json').write_text(json.dumps({'version': '1'}), encoding='utf-8')
     monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
-    monkeypatch.setattr(dv_utility.rtnas, 'fetch_url', _raise(rtnas.RtnasError('cannot reach rt-nas')))
+    _nas_down(monkeypatch)
 
     inst.check_for_update()
 
-    assert rec['launched'] == [NAS]
-    assert any('GCS 與公司 RT NAS 都無法連線' in r for r in rec['release'])
+    assert rec['launched'] == [GCS]
+    assert any('公司 RT NAS 與 GCS 都無法連線' in r for r in rec['release'])
 
 
 def test_both_down_without_install_names_both(tmp_path, monkeypatch):
     inst, rec = _inst(tmp_path)
     monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
-    monkeypatch.setattr(dv_utility.rtnas, 'fetch_url', _raise(rtnas.RtnasError('down')))
+    _nas_down(monkeypatch)
 
     inst.check_for_update()
 
     assert rec['launched'] == []
-    assert any('GCS 與公司 RT NAS 都無法連線' in s for s in rec['status'])
+    assert any('公司 RT NAS 與 GCS 都無法連線' in s for s in rec['status'])
 
 
-def test_nas_login_needed_after_fallback_is_asked_on_next_click(tmp_path, monkeypatch):
-    inst, rec = _inst(tmp_path)
-    inst.nas_store = _Store(creds=None)
-    monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
-    monkeypatch.setattr(dv_utility.rtnas, 'fetch_url', _raise(rtnas.AuthError('no saved login')))
-
-    inst.check_for_update()
-
-    assert any('登入公司 RT NAS' in s for s in rec['status'])
-    # next click: start_update starts from GCS again, but the NAS login is asked up front
-    inst.target = inst.sources[0]
-    assert inst.nas_login_url() == NAS
-    assert inst.needs_nas_login()
-
-
-def test_dual_tool_needs_no_nas_login_up_front(tmp_path):
+def test_dual_tool_asks_for_the_nas_login_once(tmp_path, monkeypatch):
     inst, _ = _inst(tmp_path)
     inst.nas_store = _Store(creds=None)
-    assert not inst.needs_nas_login()
+    calls = _no_thread(monkeypatch)
+    marker = tmp_path / 'rtnas' / 'declined'
+    monkeypatch.setattr(dv_utility, '_NAS_DECLINED', marker)
+    inst.check_work_dir = lambda: True
+    inst.choose_work_dir = type('C', (), {'currentText': lambda self: str(tmp_path)})()
+    asked = []
+    inst.prompt_nas_login = lambda url=None, intro=None: asked.append(intro) or False
+
+    assert inst.needs_nas_login()
+    inst.ensure_work_dir()
+    assert len(asked) == 1 and 'GCS' in asked[0]
+    assert inst.target == GCS and marker.is_file() and calls == ['check_for_update']
+
+    inst.target = inst.sources[0]          # next click
+    inst.ensure_work_dir()
+    assert len(asked) == 1 and inst.target == GCS
+
+
+def test_dual_tool_login_ok_stays_on_the_nas(tmp_path, monkeypatch):
+    inst, _ = _inst(tmp_path)
+    inst.nas_store = _Store(creds=None)
+    _no_thread(monkeypatch)
+    monkeypatch.setattr(dv_utility, '_NAS_DECLINED', tmp_path / 'declined')
+    inst.check_work_dir = lambda: True
+    inst.choose_work_dir = type('C', (), {'currentText': lambda self: str(tmp_path)})()
+    inst.prompt_nas_login = lambda url=None, intro=None: True
+
+    inst.ensure_work_dir()
+    assert inst.target == NAS and not (tmp_path / 'declined').exists()
 
 
 # -- download ------------------------------------------------------------------------------------
@@ -253,6 +287,7 @@ def test_download_status_names_gcs(tmp_path, monkeypatch):
     with zipfile.ZipFile(buf, 'w') as z:
         z.writestr('a.txt', b'A')
     inst, rec = _download_inst(tmp_path, GCS_ZIP)
+    inst.target = GCS
     monkeypatch.setattr(dv_utility.requests, 'get', lambda *a, **k: _Stream(buf.getvalue()))
     monkeypatch.chdir(tmp_path)
 
@@ -262,17 +297,32 @@ def test_download_status_names_gcs(tmp_path, monkeypatch):
     assert rec['launched'] == [GCS]
 
 
-def test_gcs_zip_download_failure_restarts_from_nas(tmp_path, monkeypatch):
+@pytest.mark.parametrize('exc', [rtnas.RtnasError('reset'), rtnas.IntegrityError('sha'),
+                                 rtnas.AuthError('rejected')])
+def test_nas_zip_download_failure_restarts_from_gcs(tmp_path, monkeypatch, exc):
+    inst, rec = _download_inst(tmp_path, NAS_ZIP)
+    calls = _no_thread(monkeypatch)
+    monkeypatch.setattr(dv_utility.rtnas, 'connect_url', _raise(exc))
+    monkeypatch.chdir(tmp_path)
+
+    inst.download_file()
+
+    assert inst.target == GCS and calls == ['check_for_update']
+    assert any('改從 GCS' in s for s in rec['status'])
+    assert not any('下載失敗' in s or '驗證失敗' in s for s in rec['status'])
+
+
+def test_gcs_zip_download_failure_is_final(tmp_path, monkeypatch):
     inst, rec = _download_inst(tmp_path, GCS_ZIP)
+    inst.target = GCS
     calls = _no_thread(monkeypatch)
     monkeypatch.setattr(dv_utility.requests, 'get', _gcs_down)
     monkeypatch.chdir(tmp_path)
 
     inst.download_file()
 
-    assert inst.target == NAS and calls == ['check_for_update']
-    assert any('改從公司 RT NAS' in s for s in rec['status'])
-    assert not any('下載失敗' in s for s in rec['status'])
+    assert inst.target == GCS and calls == []
+    assert any('下載失敗' in s for s in rec['status'])
 
 
 def test_release_label_names_the_source(tmp_path):

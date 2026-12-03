@@ -1,4 +1,4 @@
-"""DV_Utility self-update: GCS version.json first, the signed RT NAS one only when GCS fails.
+"""DV_Utility self-update: the signed RT NAS version.json first, the GCS one only when the NAS fails.
 
 No network: requests.get, rtnas.fetch_url and the NAS download are replaced.
 """
@@ -61,24 +61,42 @@ def _signed_nas(monkeypatch, **over):
 
 # -- update_check ----------------------------------------------------------------------------
 
-def test_gcs_manifest_is_used_first(monkeypatch):
-    seen = []
+def _nas_down(*a, **k):
+    raise rtnas.RtnasError('cannot reach rt-nas.realsil.com.cn:22: timed out')
+
+
+def _no_login(*a, **k):
+    raise rtnas.AuthError('no saved RT NAS credentials')
+
+
+def test_signed_nas_manifest_is_used_first(monkeypatch):
+    raw = _signed_nas(monkeypatch)
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw,
+                             get=lambda *a, **k: pytest.fail('GCS used while the NAS is up'))
+    assert info['source'] == 'NAS' and info['zip_url'] == NAS_ZIP
+
+
+@pytest.mark.parametrize('nas', [_nas_down, _no_login])
+def test_nas_failure_falls_back_to_gcs(nas):
+    seen, fell = [], []
 
     def get(url, timeout=None):
         seen.append(url)
         return _Resp(_gcs_manifest())
 
-    info = uc.fetch_manifest(fetch=lambda *a, **k: pytest.fail('NAS used while GCS is up'), get=get)
+    info = uc.fetch_manifest(fetch=nas, get=get, on_fallback=fell.append)
     assert info['source'] == 'GCS' and info['zip_url'] == GCS_ZIP
-    assert seen == [uc.GCS_VERSION_URL]
+    assert seen == [uc.GCS_VERSION_URL] and isinstance(fell[0], rtnas.RtnasError)
 
 
-def test_gcs_down_falls_back_to_signed_nas(monkeypatch):
-    raw = _signed_nas(monkeypatch)
-    fell = []
-    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=_gcs_down, on_fallback=fell.append)
-    assert info['source'] == 'NAS' and info['zip_url'] == NAS_ZIP
-    assert isinstance(fell[0], requests.ConnectionError)
+@pytest.mark.parametrize('raw', [
+    b'not json',
+    json.dumps({'version': 'v20261201', 'zip_url': NAS_ZIP, 'sha256': 'abc'}).encode(),   # unsigned
+])
+def test_bad_nas_manifest_falls_back_to_gcs(raw):
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw,
+                             get=lambda *a, **k: _Resp(_gcs_manifest()))
+    assert info['source'] == 'GCS'
 
 
 @pytest.mark.parametrize('resp', [
@@ -88,29 +106,26 @@ def test_gcs_down_falls_back_to_signed_nas(monkeypatch):
     _Resp(_gcs_manifest(zip_url=NAS_ZIP)),
     _Resp(_gcs_manifest(sha256='')),
 ])
-def test_bad_gcs_manifest_falls_back_to_nas(monkeypatch, resp):
-    raw = _signed_nas(monkeypatch)
-    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=lambda *a, **k: resp)
-    assert info['source'] == 'NAS'
+def test_bad_gcs_manifest_is_refused(resp):
+    with pytest.raises(Exception):
+        uc.fetch_manifest(fetch=_nas_down, get=lambda *a, **k: resp)
 
 
-def test_gcs_down_and_no_nas_login_raises_auth_error(monkeypatch):
+def test_both_down_without_nas_login_raises_auth_error(monkeypatch):
     monkeypatch.setattr(uc, '_is_packaged', lambda: True)
-
-    def no_login(*a, **k):
-        raise rtnas.AuthError('no saved RT NAS credentials')
-
     with pytest.raises(rtnas.AuthError):
-        uc.check_for_update('v20261101', fetch=no_login, get=_gcs_down)
+        uc.check_for_update('v20261101', fetch=_no_login, get=_gcs_down)
 
 
-def test_gcs_reachable_needs_no_nas_login(monkeypatch):
+def test_both_down_raises_the_gcs_error_when_the_nas_did_not_answer(monkeypatch):
     monkeypatch.setattr(uc, '_is_packaged', lambda: True)
+    with pytest.raises(requests.ConnectionError):
+        uc.check_for_update('v20261101', fetch=_nas_down, get=_gcs_down)
 
-    def no_login(*a, **k):
-        raise rtnas.AuthError('no saved RT NAS credentials')
 
-    info = uc.check_for_update('v20261101', fetch=no_login,
+def test_no_nas_login_still_updates_from_gcs(monkeypatch):
+    monkeypatch.setattr(uc, '_is_packaged', lambda: True)
+    info = uc.check_for_update('v20261101', fetch=_no_login,
                                get=lambda *a, **k: _Resp(_gcs_manifest()))
     assert info['version'] == 'v20261201' and info['source'] == 'GCS'
 
@@ -138,7 +153,7 @@ def test_download_zip_from_gcs_checks_sha(tmp_path):
     assert not dest.exists()
 
 
-def test_run_update_shows_gcs_source(tmp_path):
+def test_run_update_shows_nas_source(tmp_path):
     target = tmp_path / 'DV_Utility.exe'
     target.write_bytes(b'OLD')
     statuses = []
@@ -148,12 +163,15 @@ def test_run_update_shows_gcs_source(tmp_path):
             f.write(_zip_payload())
 
     v = dv_updater.run_update(str(target), statuses.append, lambda d, t: None,
-                              fetch_manifest=lambda **k: _gcs_manifest(), download=download)
+                              fetch_manifest=lambda **k: {'version': 'v20261201', 'zip_url': NAS_ZIP,
+                                                          'sha256': 'abc', 'source': 'NAS'},
+                              download=download)
     assert v == 'v20261201' and target.read_bytes() == b'NEW-EXE'
-    assert any('來源: GCS' in s for s in statuses)
+    assert any('來源: NAS' in s for s in statuses)
 
 
-def test_run_update_gcs_download_failure_retries_from_nas(tmp_path):
+@pytest.mark.parametrize('err', [rtnas.RtnasError('reset'), rtnas.IntegrityError('sha'), OSError('eof')])
+def test_run_update_nas_download_failure_retries_from_gcs(tmp_path, err):
     target = tmp_path / 'DV_Utility.exe'
     target.write_bytes(b'OLD')
     statuses, urls = [], []
@@ -161,35 +179,34 @@ def test_run_update_gcs_download_failure_retries_from_nas(tmp_path):
 
     def download(info, dest, progress_cb=None):
         urls.append(info['zip_url'])
-        if info['zip_url'] == GCS_ZIP:
+        if info['zip_url'] == NAS_ZIP:
             with open(dest, 'wb') as f:
                 f.write(b'half')
-            raise requests.ConnectionError('reset')
+            raise err
         with open(dest, 'wb') as f:
             f.write(_zip_payload())
 
     v = dv_updater.run_update(str(target), statuses.append, lambda d, t: None,
-                              fetch_manifest=lambda **k: _gcs_manifest(), download=download,
-                              fetch_nas_manifest=lambda: nas_info)
+                              fetch_manifest=lambda **k: nas_info, download=download,
+                              fetch_gcs_manifest=lambda: dict(_gcs_manifest(), source='GCS'))
     assert v == 'v20261201' and target.read_bytes() == b'NEW-EXE'
-    assert urls == [GCS_ZIP, NAS_ZIP]
-    assert any('改從公司 RT NAS' in s for s in statuses)
-    assert any('來源: NAS' in s for s in statuses)
+    assert urls == [NAS_ZIP, GCS_ZIP]
+    assert any('改從 GCS' in s for s in statuses)
+    assert any('來源: GCS' in s for s in statuses)
 
 
-def test_run_update_nas_download_failure_is_not_retried(tmp_path):
+def test_run_update_gcs_download_failure_is_not_retried(tmp_path):
     target = tmp_path / 'DV_Utility.exe'
     target.write_bytes(b'OLD')
 
     def download(info, dest, progress_cb=None):
-        raise rtnas.IntegrityError('sha')
+        raise requests.ConnectionError('reset')
 
-    with pytest.raises(rtnas.IntegrityError):
+    with pytest.raises(requests.ConnectionError):
         dv_updater.run_update(str(target), lambda s: None, lambda d, t: None,
-                              fetch_manifest=lambda **k: {'version': 'v1', 'zip_url': NAS_ZIP,
-                                                          'sha256': 'a'},
+                              fetch_manifest=lambda **k: _gcs_manifest(),
                               download=download,
-                              fetch_nas_manifest=lambda: pytest.fail('already on the NAS'))
+                              fetch_gcs_manifest=lambda: pytest.fail('already on GCS'))
     assert target.read_bytes() == b'OLD'
 
 

@@ -13,13 +13,14 @@ import requests
 
 import rtnas
 
-# 雙來源: 先讀 GCS 的 version.json, GCS 不通 (或內容不合格) 才讀公司 RT NAS 上已簽章的那份。
+# 雙來源 (owner 2026-12-03): 先讀公司 RT NAS 上已簽章的 version.json, NAS 不通 (未存登入 / 逾時 /
+# 內容不合格) 才讀 GCS 的那份。
 # GCS: upload_to_gcs.py 上傳 (zip_url 指向 GCS); NAS: release_dv_utility.py --publish-nas 簽章上傳。
 GCS_VERSION_URL = 'https://storage.googleapis.com/realtek-pccdcic-dv/DVUtility/version.json'
 GCS_ZIP_PREFIX = 'https://storage.googleapis.com/realtek-pccdcic-dv/DVUtility/'
 VERSION_URL = rtnas.build_sftp_url(rtnas.NAS_HOST, rtnas.NAS_RELEASE_ROOT + '/DVUtility/version.json')
 NAS_VERSION_URL = VERSION_URL
-_GCS_TIMEOUT = (5, 15)      # (connect, read) 秒: GCS 被擋時要快點改走 NAS
+_GCS_TIMEOUT = (5, 15)      # (connect, read) 秒
 
 
 def _version_key(v):
@@ -59,17 +60,23 @@ def fetch_gcs_manifest(get=None):
 
 
 def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None):
-    """先 GCS、不通才 NAS: 回傳 manifest dict, info["source"] = "GCS" 或 "NAS"。
+    """先 NAS、不通才 GCS: 回傳 manifest dict, info["source"] = "NAS" 或 "GCS"。
 
-    GCS 失敗時呼叫 on_fallback(exc) (可選, 供顯示 / log), 再讀 NAS; NAS 的例外照常丟出
-    (未存 NAS 登入 = rtnas.AuthError)。
+    NAS 失敗時呼叫 on_fallback(exc) (可選, 供顯示 / log), 再讀 GCS。兩邊都失敗: NAS 是因為
+    沒有 / 被拒的登入 (rtnas.AuthError) 就丟它 (主程式據此請使用者登入), 否則丟 GCS 的例外。
     """
     try:
-        return fetch_gcs_manifest(get=get)
+        return fetch_nas_manifest(store=store, fetch=fetch)
     except Exception as e:
+        nas_error = e
         if on_fallback:
             on_fallback(e)
-    return fetch_nas_manifest(store=store, fetch=fetch)
+    try:
+        return fetch_gcs_manifest(get=get)
+    except Exception:
+        if isinstance(nas_error, rtnas.AuthError):
+            raise nas_error
+        raise
 
 
 def fetch_nas_manifest(store=None, fetch=None):
@@ -90,9 +97,9 @@ def fetch_nas_manifest(store=None, fetch=None):
 
 
 def check_for_update(current_version, store=None, fetch=None, get=None):
-    """讀 version.json (先 GCS、不通才 NAS) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
+    """讀 version.json (先 NAS、不通才 GCS) 比對目前版本; 有更新回 info dict, 否則 None (含非打包)。
 
-    GCS 不通且未存 NAS 登入 / NAS 拒絕已存的密碼 -> 丟 rtnas.AuthError (主程式據此跳出登入視窗);
+    GCS 也不通且未存 NAS 登入 / NAS 拒絕已存的密碼 -> 丟 rtnas.AuthError (主程式據此跳出登入視窗);
     其他錯誤 (兩邊都連不上 / 簽章不符 ...) 照常丟出。
     """
     if not _is_packaged():

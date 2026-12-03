@@ -52,23 +52,32 @@ def _fail(*a, **k):
     raise OSError("unreachable")
 
 
-def test_gcs_first_and_the_cache_is_saved(tmp_path):
+def test_gcs_when_the_nas_fails_and_the_cache_is_saved(tmp_path):
     cache = tmp_path / "setting.json"
     menu, src = setting_menu.load_menu(str(cache), get=lambda url, timeout: _Resp({"menu": MENU}), fetch=_fail)
     assert (menu, src) == (MENU, "GCS")
     assert json.loads(cache.read_text(encoding="utf-8")) == MENU
 
 
-def test_nas_when_gcs_fails_and_its_signature_is_checked(tmp_path, monkeypatch):
+def test_nas_first_and_its_signature_is_checked(tmp_path, monkeypatch):
     seen = {}
 
     def verify(raw, expected_path=None):
         seen["path"] = expected_path
         return json.loads(raw)
+
+    def gcs(*a, **k):
+        raise AssertionError("GCS must not be read when the NAS answers")
     monkeypatch.setattr(setting_menu.rtnas, "verify_signed_json", verify)
-    menu, src = setting_menu.load_menu(str(tmp_path / "c.json"), get=_fail,
+    menu, src = setting_menu.load_menu(str(tmp_path / "c.json"), get=gcs,
                                        fetch=lambda url, store=None: json.dumps({"menu": MENU}).encode())
     assert (menu, src) == (MENU, "NAS") and seen["path"] == setting_menu.NAS_MENU_PATH
+
+
+def test_dual_entry_lists_the_nas_first():
+    entry = {"gcs": "https://storage.googleapis.com/x/v.json",
+             "nas": "sftp://rt-nas.realsil.com.cn/PC/DV_RT/DV_Utility/x/v.json"}
+    assert setting_menu.sources(entry) == [entry["nas"], entry["gcs"]]
 
 
 def test_unsigned_nas_menu_is_refused(tmp_path):
