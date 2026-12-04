@@ -678,3 +678,77 @@ def test_local_write_failure_is_not_a_nas_error(tmp_path, monkeypatch):
     with pytest.raises(OSError) as e:
         rtnas.download_to_file(_Sftp(), "/PC/z.zip", tmp_path / "z")
     assert not isinstance(e.value, rtnas.RtnasError)
+
+
+# ── a slow domain login is not a rejected password (bug 2026-12-04) ─────────
+# The client timeout (5 s) also capped the SSH auth wait; paramiko then raises
+# AuthenticationException("Authentication timeout."), which connect reported as AuthError and
+# connect_url answered by deleting the saved password.
+
+def _fake_paramiko(monkeypatch, auth_exc):
+    import socket
+    import types
+
+    class AuthenticationException(Exception):
+        pass
+
+    seen = {}
+
+    class Key:
+        def asbytes(self):
+            return b"k"
+
+    class Transport:
+        def __init__(self, sock):
+            pass
+
+        def start_client(self, timeout=None):
+            seen["auth_timeout"] = self.auth_timeout
+
+        def get_remote_server_key(self):
+            return Key()
+
+        def auth_password(self, username, password):
+            raise AuthenticationException(auth_exc)
+
+        def close(self):
+            pass
+
+    fake = types.SimpleNamespace(Transport=Transport, AuthenticationException=AuthenticationException)
+    monkeypatch.setitem(sys.modules, "paramiko", fake)
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: object())
+    monkeypatch.setattr(rtnas, "host_key_ok", lambda host, key: True)
+    return seen
+
+
+def test_auth_timeout_is_a_nas_problem_not_a_bad_password(monkeypatch):
+    _fake_paramiko(monkeypatch, "Authentication timeout.")
+    with pytest.raises(rtnas.RtnasError) as e:
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
+    assert not isinstance(e.value, rtnas.AuthError)
+
+
+def test_a_real_rejection_is_still_auth_error(monkeypatch):
+    _fake_paramiko(monkeypatch, "Authentication failed.")
+    with pytest.raises(rtnas.AuthError):
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
+
+
+def test_the_login_gets_longer_than_the_client_connect_timeout(monkeypatch):
+    seen = _fake_paramiko(monkeypatch, "Authentication failed.")
+    with pytest.raises(rtnas.AuthError):
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
+    assert seen["auth_timeout"] >= rtnas.AUTH_TIMEOUT > rtnas.CLIENT_TIMEOUT
+
+
+def test_slow_login_keeps_the_saved_password(monkeypatch, tmp_path):
+    _fake_paramiko(monkeypatch, "Authentication timeout.")
+    rtnas.reset_nas_down()
+    store = rtnas.CredentialStore(tmp_path / "c.json", protect=_fake_protect, unprotect=_fake_unprotect)
+    store.save("user", "pw")
+    try:
+        with pytest.raises(rtnas.RtnasError):
+            rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=store)
+        assert store.load() == ("user", "pw")
+    finally:
+        rtnas.reset_nas_down()

@@ -38,6 +38,10 @@ CONNECT_TIMEOUT = 15  # seconds (publisher)
 # Clients try the NAS first and GCS when it fails: a user must not wait long for a NAS that
 # does not answer (owner 2026-12-03: 5 s, then GCS for the rest of the run).
 CLIENT_TIMEOUT = 5
+# The SSH password login itself: a domain login on the NAS can take ~15 s while the NAS is
+# answering, so it gets its own, longer limit. Running out of it is a NAS problem (fall back to
+# GCS, keep the saved password), never a rejected password.
+AUTH_TIMEOUT = 30
 # Longest silence on an open SFTP channel before a read or write fails. The publisher's uploads
 # may stall a while; a client reading through connect_url gives up sooner and goes to GCS.
 READ_TIMEOUT = 60
@@ -404,7 +408,7 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
         raise RtnasError(f"SFTP connection to {host} failed: {e}") from e
     try:
         transport.banner_timeout = timeout
-        transport.auth_timeout = timeout
+        transport.auth_timeout = max(timeout, AUTH_TIMEOUT)
         transport.start_client(timeout=timeout)
         key = transport.get_remote_server_key()
         if not host_key_ok(host, key.asbytes()):
@@ -412,6 +416,8 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
         try:
             transport.auth_password(username, password)
         except paramiko.AuthenticationException as e:
+            if "timeout" in str(e).lower():   # paramiko: "Authentication timeout."
+                raise RtnasError(f"NAS login timed out for {username}") from e
             raise AuthError(f"NAS login rejected for {username}") from e
         sftp = paramiko.SFTPClient.from_transport(transport)
         sftp.get_channel().settimeout(READ_TIMEOUT)
