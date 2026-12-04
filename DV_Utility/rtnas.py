@@ -41,7 +41,7 @@ CLIENT_TIMEOUT = 5
 # The SSH password login itself: a domain login on the NAS can take ~15 s while the NAS is
 # answering, so it gets its own, longer limit. Running out of it is a NAS problem (fall back to
 # GCS, keep the saved password), never a rejected password.
-AUTH_TIMEOUT = 30
+AUTH_TIMEOUT = 20
 # Longest silence on an open SFTP channel before a read or write fails. The publisher's uploads
 # may stall a while; a client reading through connect_url gives up sooner and goes to GCS.
 READ_TIMEOUT = 60
@@ -97,6 +97,11 @@ class RtnasError(Exception):
 class AuthError(RtnasError):
     """No saved credentials, or the NAS rejected them — ask the user again."""
 
+
+
+class LoginUnsettledError(RtnasError):
+    """The NAS login neither succeeded nor was rejected (timeout, link dropped mid-login):
+    a NAS problem, so the saved password is kept."""
 
 class HostKeyError(RtnasError):
     """The server's host key is not the pinned one."""
@@ -416,9 +421,13 @@ def connect(host, port, username, password, timeout=CONNECT_TIMEOUT):
         try:
             transport.auth_password(username, password)
         except paramiko.AuthenticationException as e:
-            if "timeout" in str(e).lower():   # paramiko: "Authentication timeout."
-                raise RtnasError(f"NAS login timed out for {username}") from e
-            raise AuthError(f"NAS login rejected for {username}") from e
+            # Only the server's own "no" is a rejected password: paramiko says exactly
+            # "Authentication failed." (or BadAuthenticationType). A timeout or a link the
+            # server dropped mid-login ("... transport shut down or saw EOF") settles nothing.
+            bad_type = getattr(paramiko, "BadAuthenticationType", ())
+            if isinstance(e, bad_type) or str(e) == "Authentication failed.":
+                raise AuthError(f"NAS login rejected for {username}") from e
+            raise LoginUnsettledError(f"NAS login did not finish for {username}: {e}") from e
         sftp = paramiko.SFTPClient.from_transport(transport)
         sftp.get_channel().settimeout(READ_TIMEOUT)
         return _Session(transport, sftp)
@@ -456,6 +465,11 @@ def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
         if clear:
             clear()
         raise
+    except LoginUnsettledError as e:
+        # The password may be wrong and the server slow to say so: send it at most once a run
+        # (domain lockout), until the user logs in again (reset_nas_down).
+        _mark_nas_down(e, seconds=float("inf"))
+        raise
     except RtnasError as e:
         _mark_nas_down(e)
         raise
@@ -471,10 +485,11 @@ def _set_read_timeout(session, seconds):
         channel.settimeout(seconds)
 
 
-def _mark_nas_down(e):
+def _mark_nas_down(e, seconds=None):
+    """Skip the NAS for *seconds* (default NAS_DOWN_SECONDS, read when it is checked)."""
     global _nas_down
     import time
-    _nas_down = (str(e) or type(e).__name__, time.monotonic())
+    _nas_down = (str(e) or type(e).__name__, time.monotonic(), seconds)
 
 
 def nas_down():
@@ -483,7 +498,8 @@ def nas_down():
     if _nas_down is None:
         return None
     import time
-    if time.monotonic() - _nas_down[1] >= NAS_DOWN_SECONDS:
+    seconds = NAS_DOWN_SECONDS if _nas_down[2] is None else _nas_down[2]
+    if time.monotonic() - _nas_down[1] >= seconds:
         _nas_down = None
         return None
     return _nas_down[0]

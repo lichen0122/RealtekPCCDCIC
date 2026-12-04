@@ -712,7 +712,7 @@ def _fake_paramiko(monkeypatch, auth_exc):
             raise AuthenticationException(auth_exc)
 
         def close(self):
-            pass
+            seen["closed"] = True
 
     fake = types.SimpleNamespace(Transport=Transport, AuthenticationException=AuthenticationException)
     monkeypatch.setitem(sys.modules, "paramiko", fake)
@@ -750,5 +750,42 @@ def test_slow_login_keeps_the_saved_password(monkeypatch, tmp_path):
         with pytest.raises(rtnas.RtnasError):
             rtnas.connect_url("sftp://rt-nas.realsil.com.cn/PC/x.json", store=store)
         assert store.load() == ("user", "pw")
+    finally:
+        rtnas.reset_nas_down()
+
+
+def test_auth_timeout_closes_the_transport(monkeypatch):
+    seen = _fake_paramiko(monkeypatch, "Authentication timeout.")
+    with pytest.raises(rtnas.RtnasError):
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
+    assert seen.get("closed")
+
+
+def test_nas_dropping_the_link_during_login_is_not_a_bad_password(monkeypatch):
+    # paramiko's message when the server hangs up mid-login (sshd LoginGraceTime, PAM gave up).
+    _fake_paramiko(monkeypatch, "Authentication failed: transport shut down or saw EOF")
+    with pytest.raises(rtnas.LoginUnsettledError):
+        rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
+
+
+def test_an_unsettled_login_skips_the_nas_for_the_rest_of_the_run(monkeypatch, tmp_path):
+    # A wrong password that the server is slow to reject must not be sent again every minute
+    # (domain lockout): one unsettled login per run, until the user logs in again.
+    _fake_paramiko(monkeypatch, "Authentication timeout.")
+    monkeypatch.setattr(rtnas, "NAS_DOWN_SECONDS", 0)
+    rtnas.reset_nas_down()
+    store = rtnas.CredentialStore(tmp_path / "c.json", protect=_fake_protect, unprotect=_fake_unprotect)
+    store.save("user", "pw")
+    url = "sftp://rt-nas.realsil.com.cn/PC/x.json"
+    try:
+        with pytest.raises(rtnas.RtnasError):
+            rtnas.connect_url(url, store=store)
+        assert rtnas.nas_down() is not None
+        with pytest.raises(rtnas.RtnasError) as e:
+            rtnas.connect_url(url, store=store,
+                              connect=lambda *a, **k: pytest.fail("must not log in again"))
+        assert "skipped" in str(e.value)
+        rtnas.reset_nas_down()
+        assert rtnas.nas_down() is None
     finally:
         rtnas.reset_nas_down()
