@@ -75,7 +75,7 @@ NAS_ENABLED = True
 # NAS is tried again (the user may have connected the VPN). A rejected login does not set it:
 # the saved password is dropped instead (see connect_url). A missing file does not set it either.
 NAS_DOWN_SECONDS = 60
-_nas_down = None          # (reason, time.monotonic() when it was set) or None
+_nas_down = None          # (reason, time.monotonic() when set, seconds or None = NAS_DOWN_SECONDS) or None
 
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
 # fetched from the NAS trustworthy (spec §27.5). The private half lives only on
@@ -98,10 +98,10 @@ class AuthError(RtnasError):
     """No saved credentials, or the NAS rejected them — ask the user again."""
 
 
-
 class LoginUnsettledError(RtnasError):
     """The NAS login neither succeeded nor was rejected (timeout, link dropped mid-login):
     a NAS problem, so the saved password is kept."""
+
 
 class HostKeyError(RtnasError):
     """The server's host key is not the pinned one."""
@@ -489,6 +489,8 @@ def _mark_nas_down(e, seconds=None):
     """Skip the NAS for *seconds* (default NAS_DOWN_SECONDS, read when it is checked)."""
     global _nas_down
     import time
+    if _nas_down is not None and _nas_down[2] == float("inf"):
+        return   # an unsettled login already skips the NAS for the whole run: keep that
     _nas_down = (str(e) or type(e).__name__, time.monotonic(), seconds)
 
 

@@ -789,3 +789,23 @@ def test_an_unsettled_login_skips_the_nas_for_the_rest_of_the_run(monkeypatch, t
         assert rtnas.nas_down() is None
     finally:
         rtnas.reset_nas_down()
+
+
+def test_installed_paramiko_still_words_a_rejection_as_we_expect():
+    # connect tells a rejected password from an unsettled login by paramiko's exact message;
+    # a paramiko upgrade that rewords it must fail here, not silently keep a wrong password.
+    import inspect
+    from paramiko import auth_handler
+    src = inspect.getsource(auth_handler)
+    assert 'AuthenticationException("Authentication failed.")' in src
+    assert 'AuthenticationException("Authentication timeout.")' in src
+
+
+def test_a_read_failure_does_not_shorten_an_unsettled_login_skip():
+    rtnas.reset_nas_down()
+    try:
+        rtnas._mark_nas_down(rtnas.LoginUnsettledError("slow"), seconds=float("inf"))
+        rtnas._mark_nas_down(rtnas.RtnasError("read failed"))
+        assert rtnas._nas_down[2] == float("inf")
+    finally:
+        rtnas.reset_nas_down()
