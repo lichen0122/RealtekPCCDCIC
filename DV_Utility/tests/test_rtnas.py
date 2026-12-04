@@ -768,9 +768,13 @@ def test_nas_dropping_the_link_during_login_is_not_a_bad_password(monkeypatch):
         rtnas.connect("rt-nas.realsil.com.cn", 22, "user", "pw", timeout=rtnas.CLIENT_TIMEOUT)
 
 
-def test_an_unsettled_login_skips_the_nas_for_the_rest_of_the_run(monkeypatch, tmp_path):
+def test_an_unsettled_login_skips_the_nas_for_login_unsettled_seconds(monkeypatch, tmp_path):
     # A wrong password that the server is slow to reject must not be sent again every minute
-    # (domain lockout): one unsettled login per run, until the user logs in again.
+    # (domain lockout): one unsettled login per LOGIN_UNSETTLED_SECONDS, or until the user
+    # logs in again; then a long-running client (Cue) tries the NAS again without a restart.
+    import time as _time
+    now = [1000.0]
+    monkeypatch.setattr(_time, "monotonic", lambda: now[0])
     _fake_paramiko(monkeypatch, "Authentication timeout.")
     monkeypatch.setattr(rtnas, "NAS_DOWN_SECONDS", 0)
     rtnas.reset_nas_down()
@@ -785,10 +789,21 @@ def test_an_unsettled_login_skips_the_nas_for_the_rest_of_the_run(monkeypatch, t
             rtnas.connect_url(url, store=store,
                               connect=lambda *a, **k: pytest.fail("must not log in again"))
         assert "skipped" in str(e.value)
-        rtnas.reset_nas_down()
+        now[0] += rtnas.LOGIN_UNSETTLED_SECONDS - 1
+        assert rtnas.nas_down() is not None
+        now[0] += 1
+        assert rtnas.nas_down() is None
+        with pytest.raises(rtnas.RtnasError):
+            rtnas.connect_url(url, store=store)      # tried again: unsettled again, skip again
+        assert rtnas.nas_down() is not None
+        rtnas.reset_nas_down()                       # the user logged in again
         assert rtnas.nas_down() is None
     finally:
         rtnas.reset_nas_down()
+
+
+def test_login_unsettled_skip_is_capped_and_longer_than_a_down_skip():
+    assert rtnas.NAS_DOWN_SECONDS < rtnas.LOGIN_UNSETTLED_SECONDS <= 600
 
 
 def test_installed_paramiko_still_words_a_rejection_as_we_expect():
@@ -801,11 +816,31 @@ def test_installed_paramiko_still_words_a_rejection_as_we_expect():
     assert 'AuthenticationException("Authentication timeout.")' in src
 
 
-def test_a_read_failure_does_not_shorten_an_unsettled_login_skip():
+def test_a_read_failure_does_not_shorten_an_unsettled_login_skip(monkeypatch):
+    import time as _time
+    now = [1000.0]
+    monkeypatch.setattr(_time, "monotonic", lambda: now[0])
     rtnas.reset_nas_down()
     try:
-        rtnas._mark_nas_down(rtnas.LoginUnsettledError("slow"), seconds=float("inf"))
+        rtnas._mark_nas_down(rtnas.LoginUnsettledError("slow"), seconds=rtnas.LOGIN_UNSETTLED_SECONDS)
+        now[0] += 30
         rtnas._mark_nas_down(rtnas.RtnasError("read failed"))
-        assert rtnas._nas_down[2] == float("inf")
+        assert rtnas._nas_down[0] == "slow"
+        now[0] += rtnas.LOGIN_UNSETTLED_SECONDS - 31
+        assert rtnas.nas_down() == "slow"
+    finally:
+        rtnas.reset_nas_down()
+
+
+def test_an_unsettled_login_extends_a_shorter_down_skip(monkeypatch):
+    import time as _time
+    now = [1000.0]
+    monkeypatch.setattr(_time, "monotonic", lambda: now[0])
+    rtnas.reset_nas_down()
+    try:
+        rtnas._mark_nas_down(rtnas.RtnasError("read failed"))
+        rtnas._mark_nas_down(rtnas.LoginUnsettledError("slow"), seconds=rtnas.LOGIN_UNSETTLED_SECONDS)
+        now[0] += rtnas.NAS_DOWN_SECONDS + 1
+        assert rtnas.nas_down() == "slow"
     finally:
         rtnas.reset_nas_down()

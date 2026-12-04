@@ -75,6 +75,12 @@ NAS_ENABLED = True
 # NAS is tried again (the user may have connected the VPN). A rejected login does not set it:
 # the saved password is dropped instead (see connect_url). A missing file does not set it either.
 NAS_DOWN_SECONDS = 60
+# A login that neither succeeded nor was rejected (LoginUnsettledError) skips the NAS longer: the
+# password may be wrong and the server slow to say so, and sending it every minute could lock the
+# domain account. 10 minutes = at most 3 tries per process in a 30-minute lockout window (the
+# state is per process: each long-running client counts on its own), yet a long-running client
+# (Cue) comes back to the NAS without a restart (owner 2026-12-04).
+LOGIN_UNSETTLED_SECONDS = 600
 _nas_down = None          # (reason, time.monotonic() when set, seconds or None = NAS_DOWN_SECONDS) or None
 
 # Ed25519 public keys (base64 of the 32 raw bytes) whose signatures make a JSON
@@ -451,8 +457,9 @@ def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
     creds = store.load()
     if creds is None:
         raise AuthError("no saved RT NAS credentials")
-    if nas_down() is not None:
-        raise RtnasError(f"RT NAS skipped for now (earlier: {_nas_down[0]})")
+    down = nas_down()
+    if down is not None:
+        raise RtnasError(f"RT NAS skipped for now (earlier: {down})")
     username, password = creds
     try:
         session = connect(host, port, username, password, timeout)
@@ -466,9 +473,10 @@ def connect_url(url, *, store=None, connect=connect, timeout=CLIENT_TIMEOUT):
             clear()
         raise
     except LoginUnsettledError as e:
-        # The password may be wrong and the server slow to say so: send it at most once a run
-        # (domain lockout), until the user logs in again (reset_nas_down).
-        _mark_nas_down(e, seconds=float("inf"))
+        # The password may be wrong and the server slow to say so: send it at most once per
+        # LOGIN_UNSETTLED_SECONDS (domain lockout), or sooner when the user logs in again
+        # (reset_nas_down).
+        _mark_nas_down(e, seconds=LOGIN_UNSETTLED_SECONDS)
         raise
     except RtnasError as e:
         _mark_nas_down(e)
@@ -486,25 +494,34 @@ def _set_read_timeout(session, seconds):
 
 
 def _mark_nas_down(e, seconds=None):
-    """Skip the NAS for *seconds* (default NAS_DOWN_SECONDS, read when it is checked)."""
+    """Skip the NAS for *seconds* (default NAS_DOWN_SECONDS, read when it is checked). A skip
+    already running that ends later is kept: a read failure must not shorten an unsettled-login
+    skip (LOGIN_UNSETTLED_SECONDS)."""
     global _nas_down
     import time
-    if _nas_down is not None and _nas_down[2] == float("inf"):
-        return   # an unsettled login already skips the NAS for the whole run: keep that
-    _nas_down = (str(e) or type(e).__name__, time.monotonic(), seconds)
+    now = time.monotonic()
+    old = _nas_down            # one read: another thread may reset it meanwhile
+    if old is not None:
+        old_end = old[1] + (NAS_DOWN_SECONDS if old[2] is None else old[2])
+        new_end = now + (NAS_DOWN_SECONDS if seconds is None else seconds)
+        if old_end > new_end:
+            return
+    _nas_down = (str(e) or type(e).__name__, now, seconds)
 
 
 def nas_down():
     """Why the NAS is skipped right now, or None while it is tried."""
     global _nas_down
-    if _nas_down is None:
+    down = _nas_down           # one read: another thread may reset it meanwhile
+    if down is None:
         return None
     import time
-    seconds = NAS_DOWN_SECONDS if _nas_down[2] is None else _nas_down[2]
-    if time.monotonic() - _nas_down[1] >= seconds:
-        _nas_down = None
+    seconds = NAS_DOWN_SECONDS if down[2] is None else down[2]
+    if time.monotonic() - down[1] >= seconds:
+        if _nas_down is down:
+            _nas_down = None
         return None
-    return _nas_down[0]
+    return down[0]
 
 
 def reset_nas_down():
