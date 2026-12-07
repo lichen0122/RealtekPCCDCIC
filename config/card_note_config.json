@@ -46,7 +46,8 @@
         "WaveJsonDesign",
         "Spec. AI Agent",
         "DV AI Agent",
-        "SD IC IDE Tool"
+        "SD IC IDE Tool",
+        "pcdic-trace"
     ],
     "AI_Task_Force": [
         "Work Record",
