@@ -276,5 +276,13 @@
         "Coverage",
         "UVM_ENV",
         "Verification"
+    ],
+    "ALC721VB_U55_RL7162": [
+        "Register",
+        "AudioDataPath",
+        "ClockGating",
+        "Coverage",
+        "UVM_ENV",
+        "Verification"
     ]
 }
