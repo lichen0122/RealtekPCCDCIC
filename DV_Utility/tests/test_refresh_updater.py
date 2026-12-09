@@ -167,6 +167,7 @@ def _gui(monkeypatch, tmp_path, info, packaged=False):
     inst._update_info = info
     inst.update_label = _Label()
     inst.update_button = _Button()
+    inst.isVisible = lambda: True
     inst.signals = type('S', (), {})()
     inst.signals.update_ready = _Signal()
     inst.signals.update_ready.connect(inst._slot_update_ready)
@@ -234,7 +235,7 @@ def test_waits_for_the_refresh_off_the_gui_thread_and_two_clicks_launch_once(mon
     assert len(launched) == 1
 
 
-def test_a_stuck_refresh_launches_nothing_and_says_so(monkeypatch, tmp_path):
+def test_stuck_refresh_first_asks_for_another_click_then_launches(monkeypatch, tmp_path):
     dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
     monkeypatch.setattr(dvu, '_updater_refresh_result', None)       # still running
     monkeypatch.setattr(dvu, '_updater_refresh', _running(5))
@@ -246,6 +247,19 @@ def test_a_stuck_refresh_launches_nothing_and_says_so(monkeypatch, tmp_path):
     assert _wait(lambda: boxes)
     assert boxes == ['請稍後再試'] and launched == [] and started == []
     assert inst.update_button.enabled
+    inst.on_update_clicked()                           # still stuck: use the updater there
+    assert _wait(lambda: launched)
+    assert started == []
+
+
+def test_error_while_preparing_still_launches(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
+
+    def bad(*a, **k):
+        raise RuntimeError('broken')
+    monkeypatch.setattr(dvu, 'prepare_update', bad)
+    inst.on_update_clicked()
+    assert _wait(lambda: launched)
 
 
 def test_no_launch_while_a_dialog_is_open(monkeypatch, tmp_path):
@@ -255,11 +269,30 @@ def test_no_launch_while_a_dialog_is_open(monkeypatch, tmp_path):
     later = []
     monkeypatch.setattr(dvu, 'QTimer', type('T', (), {'singleShot': staticmethod(lambda ms, ctx, fn: later.append(fn))}))
     inst.on_update_clicked()
-    _wait(lambda: later)
-    assert launched == [] and later
+    assert _wait(lambda: later)
+    assert launched == []
     modal[0] = None                                    # the dialog closed
     later.pop()()
     assert len(launched) == 1
+
+
+def test_a_dialog_that_stays_open_drops_the_update(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    monkeypatch.setattr(dvu.QApplication, 'activeModalWidget', staticmethod(lambda: object()))
+    monkeypatch.setattr(dvu, 'QTimer', type('T', (), {'singleShot': staticmethod(lambda ms, ctx, fn: fn())}))
+    boxes = []
+    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
+    inst.on_update_clicked()
+    assert _wait(lambda: boxes)
+    assert boxes == ['無法更新'] and launched == [] and inst.update_button.enabled
+
+
+def test_closed_window_launches_nothing(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    inst.isVisible = lambda: False
+    inst.on_update_clicked()
+    _wait(lambda: False, timeout=0.5)
+    assert launched == []
 
 
 def test_failed_refresh_is_retried_in_the_worker_before_launch(monkeypatch, tmp_path):
