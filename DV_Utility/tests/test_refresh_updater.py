@@ -141,22 +141,16 @@ class _Button:
         self.enabled = v
 
 
-class _Loop:
-    """Stands in for the Qt event loop: QTimer.singleShot queues, run() fires them in order."""
+class _Signal:
     def __init__(self):
-        self.queue = []
+        self.slots = []
 
-    def singleShot(self, ms, ctx, fn):
-        self.queue.append((ms, fn))
+    def connect(self, fn):
+        self.slots.append(fn)
 
-    def run(self, until=lambda: False, limit=1000):
-        n = 0
-        while self.queue and n < limit and not until():
-            ms, fn = self.queue.pop(0)
-            time.sleep(ms / 1000 / 30)     # 30x faster than real
-            fn()
-            n += 1
-        return n
+    def emit(self, *a):
+        for fn in self.slots:
+            fn(*a)
 
 
 def _gui(monkeypatch, tmp_path, info, packaged=False):
@@ -168,17 +162,26 @@ def _gui(monkeypatch, tmp_path, info, packaged=False):
     inst._update_info = info
     inst.update_label = _Label()
     inst.update_button = _Button()
+    inst.signals = type('S', (), {})()
+    inst.signals.update_ready = _Signal()
+    inst.signals.update_ready.connect(inst._slot_update_ready)
     quit_calls = []
     inst.app = type('A', (), {'quit': lambda self: quit_calls.append(1)})()
     monkeypatch.setattr(uc, 'launcher_exe', lambda: str(exe))
     monkeypatch.setattr(uc, '_is_packaged', lambda: packaged)
     launched = []
     monkeypatch.setattr(dv_utility.subprocess, 'Popen', lambda args, **k: launched.append(args))
-    loop = _Loop()
-    monkeypatch.setattr(dv_utility, 'QTimer', loop)
     monkeypatch.setattr(dv_utility, '_updater_refresh', None)
     monkeypatch.setattr(dv_utility, '_updater_refresh_result', 'current')
-    return dv_utility, inst, launched, quit_calls, loop
+    return dv_utility, inst, launched, quit_calls
+
+
+def _wait(cond, timeout=5):
+    end = time.time() + timeout
+    while not cond() and time.time() < end:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    return cond()
 
 
 def _arg(args, name):
@@ -186,15 +189,7 @@ def _arg(args, name):
 
 
 GCS = uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'
-
-
-def test_update_hands_old_updaters_the_gcs_zip(monkeypatch, tmp_path):
-    info = {'version': 'v20261210', 'zip_url': 'sftp://rt-nas.realsil.com.cn/x/DV_Utility.zip', 'sha256': 'abc',
-            'gcs_zip_url': GCS}
-    dvu, inst, launched, quit_calls, _ = _gui(monkeypatch, tmp_path, info)
-    inst.on_update_clicked()
-    assert _arg(launched[0], '--zip-url') == GCS
-    assert _arg(launched[0], '--sha256') == 'abc' and quit_calls == [1]
+INFO = {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'}
 
 
 def _running(seconds):
@@ -203,37 +198,82 @@ def _running(seconds):
     return t
 
 
-def test_update_waits_for_the_refresh_and_clicks_twice_launch_once(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
-    t = _running(0.3)
-    monkeypatch.setattr(dvu, '_updater_refresh', t)
+def test_update_hands_old_updaters_the_gcs_zip(monkeypatch, tmp_path):
+    info = {'version': 'v20261210', 'zip_url': 'sftp://rt-nas.realsil.com.cn/x/DV_Utility.zip', 'sha256': 'abc',
+            'gcs_zip_url': GCS}
+    dvu, inst, launched, quit_calls = _gui(monkeypatch, tmp_path, info)
+    inst.on_update_clicked()
+    assert _wait(lambda: launched)
+    assert _arg(launched[0], '--zip-url') == GCS
+    assert _arg(launched[0], '--sha256') == 'abc' and quit_calls == [1]
+
+
+def test_waits_for_the_refresh_off_the_gui_thread_and_two_clicks_launch_once(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    monkeypatch.setattr(dvu, '_updater_refresh', _running(0.3))
+    t0 = time.time()
     inst.on_update_clicked()
     inst.on_update_clicked()                          # second click while waiting
+    assert time.time() - t0 < 0.2                     # the click returned at once
     assert launched == [] and not inst.update_button.enabled
     assert inst.update_label.text() == '準備更新中 …'
-    loop.run(until=lambda: bool(launched))
-    t.join()
-    loop.run()
+    assert _wait(lambda: launched)
+    time.sleep(0.2)
     assert len(launched) == 1
 
 
-def test_timeout_asks_to_click_again_and_starts_no_second_refresh(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
-                                        packaged=True)
+def test_a_stuck_refresh_still_launches_after_the_wait(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
     monkeypatch.setattr(dvu, '_updater_refresh_result', None)       # still running
     monkeypatch.setattr(dvu, '_updater_refresh', _running(5))
-    monkeypatch.setattr(inst, '_UPDATE_WAIT_MAX_MS', 900, raising=False)
-    started, boxes = [], []
+    monkeypatch.setattr(inst, '_UPDATE_WAIT_S', 0.3, raising=False)
+    started = []
     monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: started.append(k))
-    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
     inst.on_update_clicked()
-    loop.run()
-    assert launched == [] and started == [] and boxes == ['請稍後再試']
+    assert _wait(lambda: launched)
+    assert started == []                              # no retry beside the running one
+
+
+def test_failed_refresh_is_retried_in_the_worker_before_launch(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
+    monkeypatch.setattr(dvu, '_updater_refresh_result', 'failed')
+    order = []
+
+    def retry(**k):
+        order.append(('retry', threading.current_thread() is not threading.main_thread()))
+    monkeypatch.setattr(dvu, 'refresh_updater_now', retry)
+    monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
+    inst.on_update_clicked()
+    assert _wait(lambda: 'launched' in order)
+    assert order == [('retry', True), 'launched']
+
+
+def test_missing_bundled_updater_is_not_retried(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
+    monkeypatch.setattr(dvu, '_updater_refresh_result', 'missing')
+    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: pytest.fail('no retry for missing'))
+    inst.on_update_clicked()
+    assert _wait(lambda: launched)
+
+
+def test_failed_launch_restores_the_banner_and_a_later_click_retries(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    boxes = []
+    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
+
+    def boom(args, **k):
+        raise OSError('blocked')
+    monkeypatch.setattr(dvu.subprocess, 'Popen', boom)
+    inst.on_update_clicked()
+    assert _wait(lambda: boxes)
     assert inst.update_button.enabled and inst.update_label.text() == '發現新版本 v20261210'
+    assert inst._update_pending is False
+    inst.on_update_clicked()
+    assert _wait(lambda: len(boxes) == 2)
 
 
-def test_error_inside_the_sequence_puts_the_button_back(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
+def test_error_before_the_launch_puts_the_button_back(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
     boxes = []
     monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
 
@@ -241,13 +281,28 @@ def test_error_inside_the_sequence_puts_the_button_back(monkeypatch, tmp_path):
         raise ValueError('odd manifest')
     monkeypatch.setattr(uc, 'legacy_zip_url', bad)
     inst.on_update_clicked()
-    assert boxes == ['無法更新'] and inst.update_button.enabled and inst._update_pending is False
-    inst.on_update_clicked()                          # a later click tries again
-    assert len(boxes) == 2
+    assert _wait(lambda: boxes) and boxes == ['無法更新']
+    assert inst.update_button.enabled and inst._update_pending is False
+
+
+def test_error_after_the_launch_never_turns_the_button_back_on(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    boxes = []
+    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
+
+    def bad_quit():
+        raise RuntimeError('quit failed')
+    inst.app = type('A', (), {'quit': lambda self: bad_quit()})()
+    inst.on_update_clicked()
+    assert _wait(lambda: launched)
+    assert boxes == [] and not inst.update_button.enabled and inst._update_launched is True
+    inst.on_update_clicked()
+    time.sleep(0.2)
+    assert len(launched) == 1
 
 
 def test_newer_manifest_during_the_wait_is_launched_and_keeps_the_banner(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
     inst.version = 'v0'
     inst._set_note_text = lambda *a: None
     inst.update_note_view = None
@@ -256,59 +311,18 @@ def test_newer_manifest_during_the_wait_is_launched_and_keeps_the_banner(monkeyp
     inst.on_update_clicked()
     inst._slot_update_available({'version': 'v2', 'zip_url': GCS, 'sha256': 'b', 'source': 'GCS'})
     assert inst.update_label.text() == '準備更新中 …'
-    loop.run(until=lambda: bool(launched))
-    time.sleep(0.4)
-    loop.run()
+    assert _wait(lambda: launched)
     assert _arg(launched[0], '--version') == 'v2' and _arg(launched[0], '--sha256') == 'b'
 
 
 def test_missing_bundled_and_no_updater_aborts_at_once(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
-                                        packaged=True)
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
     (tmp_path / 'dv_updater.exe').unlink()
     monkeypatch.setattr(dvu, '_updater_refresh_result', 'missing')
     boxes = []
     monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
     inst.on_update_clicked()
     assert boxes == ['無法更新'] and inst.update_button.enabled and launched == []
-
-
-def test_failed_refresh_is_retried_in_the_background_before_launch(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
-                                        packaged=True)
-    monkeypatch.setattr(dvu, '_updater_refresh_result', 'failed')
-    order = []
-
-    def retry(**k):
-        order.append(('retry', k, threading.current_thread() is not threading.main_thread()))
-        dvu._updater_refresh_result = 'replaced'
-    monkeypatch.setattr(dvu, 'refresh_updater_now', retry)
-    monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
-    inst.on_update_clicked()
-    loop.run(until=lambda: 'launched' in order)
-    assert order[0][0] == 'retry' and order[0][2] is True and order[-1] == 'launched'
-
-
-def test_missing_bundled_updater_is_not_retried(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
-                                        packaged=True)
-    monkeypatch.setattr(dvu, '_updater_refresh_result', 'missing')
-    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: pytest.fail('no retry for missing'))
-    inst.on_update_clicked()
-    assert len(launched) == 1
-
-
-def test_failed_launch_restores_the_banner(monkeypatch, tmp_path):
-    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
-    boxes = []
-    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a))
-
-    def boom(args, **k):
-        raise OSError('blocked')
-    monkeypatch.setattr(dvu.subprocess, 'Popen', boom)
-    inst.on_update_clicked()
-    assert boxes and inst.update_button.enabled and inst.update_label.text() == '發現新版本 v20261210'
-    assert inst._update_pending is False
 
 
 def test_stale_copy_cleanup_runs_even_when_current(tmp_path):

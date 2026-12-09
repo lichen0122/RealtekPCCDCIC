@@ -245,6 +245,21 @@ def start_updater_refresh():
     return _updater_refresh
 
 
+def prepare_update(wait_s=60):
+    """Worker thread, before the updater is launched: let the start-up refresh finish (at most
+    wait_s), and retry it once when it failed (its file was still locked; the old updater has
+    usually let go by now). Launching after a timeout is safe: the refresh replaces the updater
+    with one atomic move, so the launch finds the old updater or the new one, never a partial file."""
+    t = _updater_refresh
+    if t is not None and t.is_alive():
+        t.join(timeout=wait_s)
+        if t.is_alive():
+            log.warning('update: updater refresh still running after %d s; launching the updater there', wait_s)
+            return
+    if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK + ('missing',):
+        refresh_updater_now(attempts=3, delay=0.5)
+
+
 class WorkerSignals(QObject):
     update_status      = Signal(str)
     update_progress    = Signal(float, float)
@@ -255,6 +270,7 @@ class WorkerSignals(QObject):
     process_added      = Signal(object)   # 攜帶新 process 紀錄, 於 GUI thread append
     update_available   = Signal(object)   # 更新檢查: 發現新版 (攜帶 manifest info dict)
     update_needs_login = Signal(bool)     # 更新檢查: 需要 NAS 登入 (True = 已存的密碼被 NAS 拒絕)
+    update_ready       = Signal()         # 更新: updater refresh settled, launch dv_updater.exe now
     show_repair        = Signal(str, bool)  # 權限修復引導: (icacls 指令, 有無 VS Code)
     set_busy           = Signal(bool)       # 連線等「不知道要多久」的步驟: 進度條改轉動 loading
 
@@ -919,6 +935,7 @@ class AutoUpdateGUI(QMainWindow):
         # 更新檢查 (worker thread -> GUI thread)
         self.signals.update_available.connect(self._slot_update_available)
         self.signals.update_needs_login.connect(self._slot_update_needs_login)
+        self.signals.update_ready.connect(self._slot_update_ready)
         self.signals.show_repair.connect(self._slot_show_repair)
 
     # ------------------------------------------------------------------ #
@@ -988,23 +1005,23 @@ class AutoUpdateGUI(QMainWindow):
         note = info.get('release_note', '')
         label = f"發現新版本 {latest} (目前 {self.version}, 來源: {info.get('source') or '?'})"
         if self.__dict__.get('_update_pending'):
-            self._update_label_text = label     # an update is starting: shown again if it aborts
+            # an update is starting: the banner stays on 準備更新中; this release is the one launched
+            # (read at launch time) and the log says so; label shown again if the start aborts
+            self._update_label_text = label
+            log.info('update: %s arrived while an update was starting; it is the one launched', latest)
         else:
             self.update_label.setText(label)
         self._set_note_text(self.update_note_view, note)
         self.update_frame.show()
 
-    _UPDATE_WAIT_MS = 300        # re-check period while the updater refresh runs
-    _UPDATE_WAIT_MAX_MS = 30000  # then give up for now and let the user click again
+    _UPDATE_WAIT_S = 60          # longest wait for the start-up updater refresh
 
     def on_update_clicked(self):
         """啟動 dv_updater.exe (下載/換裝/重啟由它負責), 隨即結束本程式讓它替換。
 
-        The updater refresh comes first, never on the GUI thread: while the start-up refresh runs,
-        re-check every 300 ms (at most 30 s, then ask the user to click again: launching while it
-        still replaces the updater could run the old one or none); when it failed, retry it once in
-        the background and wait the same way. The button is off meanwhile, so one click launches
-        one updater, and any error puts the button and the banner back."""
+        The updater refresh comes first, in a worker thread (prepare_update), never on the GUI thread;
+        update_ready then launches the updater here. The button is off from the click on, so one
+        click launches one updater; an abort before the launch puts the button and banner back."""
         if self.__dict__.get('_update_pending'):
             return
         target = update_check.launcher_exe()
@@ -1018,36 +1035,30 @@ class AutoUpdateGUI(QMainWindow):
             QMessageBox.warning(self, "無法更新", f"找不到更新器:\n{updater}")
             return
         self._update_pending = True
+        self._update_launched = False
+        self._update_target = (target, updater)
         self._update_label_text = self.update_label.text()
         self.update_button.setEnabled(False)
         self.update_label.setText('準備更新中 …')
-        retried = [False]
 
-        def step(waited=0):
-            global _updater_refresh
+        def work():
             try:
-                if _updater_refresh is not None and _updater_refresh.is_alive():
-                    if waited < self._UPDATE_WAIT_MAX_MS:
-                        QTimer.singleShot(self._UPDATE_WAIT_MS, self, lambda: step(waited + self._UPDATE_WAIT_MS))
-                        return
-                    log.warning('update: updater refresh still running after %d s; not launching', waited // 1000)
-                    return self._update_abort("請稍後再試", "更新器還在準備中, 請過幾秒再按一次「一鍵更新並重啟」。")
-                if (update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK + ('missing',)
-                        and not retried[0]):
-                    # the start-up refresh failed (its file was still locked): the old updater has
-                    # usually let go by now; retry once, in the background
-                    retried[0] = True
-                    _updater_refresh = threading.Thread(target=refresh_updater_now,
-                                                        kwargs={'attempts': 2, 'delay': 0.5}, daemon=True)
-                    _updater_refresh.start()
-                    QTimer.singleShot(self._UPDATE_WAIT_MS, self, lambda: step(waited + self._UPDATE_WAIT_MS))
-                    return
-                self._launch_updater(target, updater)
-            except Exception as e:  # noqa: BLE001 - never leave the button off
-                log.exception('update sequence failed')
-                self._update_abort("無法更新", f"準備更新時發生錯誤:\n{e}")
+                prepare_update(self._UPDATE_WAIT_S)
+            finally:
+                self.signals.update_ready.emit()
+        threading.Thread(target=work, daemon=True).start()
 
-        step()
+    def _slot_update_ready(self):
+        """GUI thread: the updater refresh is settled (or gave up); launch the updater."""
+        if not self.__dict__.get('_update_pending') or self.__dict__.get('_update_launched'):
+            return
+        target, updater = self._update_target
+        try:
+            self._launch_updater(target, updater)
+        except Exception as e:  # noqa: BLE001 - never leave the button off before a launch
+            log.exception('update launch failed')
+            if not self._update_launched and self._update_pending:   # not aborted already
+                self._update_abort("無法更新", f"準備更新時發生錯誤:\n{e}")
 
     def _update_abort(self, title, text):
         self._update_pending = False
@@ -1081,6 +1092,7 @@ class AutoUpdateGUI(QMainWindow):
         except Exception as e:
             log.exception('failed to launch updater')
             return self._update_abort("無法更新", f"啟動更新器失敗:\n{e}")
+        self._update_launched = True     # from here on the button stays off whatever happens
         log.info('updater launched (target=%s); quitting for swap', target)
         self.app.quit()
 
