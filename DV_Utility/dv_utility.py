@@ -248,16 +248,18 @@ def start_updater_refresh():
 def prepare_update(wait_s=60):
     """Worker thread, before the updater is launched: let the start-up refresh finish (at most
     wait_s), and retry it once when it failed (its file was still locked; the old updater has
-    usually let go by now). Launching after a timeout is safe: the refresh replaces the updater
-    with one atomic move, so the launch finds the old updater or the new one, never a partial file."""
+    usually let go by now). Returns False when the refresh is still running after wait_s: then
+    nothing is launched (an old updater might be the one there, and quitting would cut the refresh
+    off); a refresh normally takes seconds, so a restart of DV_Utility is the way out."""
     t = _updater_refresh
     if t is not None and t.is_alive():
         t.join(timeout=wait_s)
         if t.is_alive():
-            log.warning('update: updater refresh still running after %d s; launching the updater there', wait_s)
-            return
+            log.warning('update: updater refresh still running after %d s; not launching', wait_s)
+            return False
     if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK + ('missing',):
         refresh_updater_now(attempts=3, delay=0.5)
+    return True
 
 
 class WorkerSignals(QObject):
@@ -270,7 +272,7 @@ class WorkerSignals(QObject):
     process_added      = Signal(object)   # 攜帶新 process 紀錄, 於 GUI thread append
     update_available   = Signal(object)   # 更新檢查: 發現新版 (攜帶 manifest info dict)
     update_needs_login = Signal(bool)     # 更新檢查: 需要 NAS 登入 (True = 已存的密碼被 NAS 拒絕)
-    update_ready       = Signal()         # 更新: updater refresh settled, launch dv_updater.exe now
+    update_ready       = Signal(bool)     # 更新: updater refresh settled (True) or still stuck (False)
     show_repair        = Signal(str, bool)  # 權限修復引導: (icacls 指令, 有無 VS Code)
     set_busy           = Signal(bool)       # 連線等「不知道要多久」的步驟: 進度條改轉動 loading
 
@@ -1004,6 +1006,8 @@ class AutoUpdateGUI(QMainWindow):
         latest = info.get('version', '')
         note = info.get('release_note', '')
         label = f"發現新版本 {latest} (目前 {self.version}, 來源: {info.get('source') or '?'})"
+        if self.__dict__.get('_update_launched'):
+            return                              # the updater is already running with its release
         if self.__dict__.get('_update_pending'):
             # an update is starting: the banner stays on 準備更新中; this release is the one launched
             # (read at launch time) and the log says so; label shown again if the start aborts
@@ -1014,7 +1018,7 @@ class AutoUpdateGUI(QMainWindow):
         self._set_note_text(self.update_note_view, note)
         self.update_frame.show()
 
-    _UPDATE_WAIT_S = 60          # longest wait for the start-up updater refresh
+    _UPDATE_WAIT_S = 60          # longest wait for the start-up updater refresh (normally seconds)
 
     def on_update_clicked(self):
         """啟動 dv_updater.exe (下載/換裝/重啟由它負責), 隨即結束本程式讓它替換。
@@ -1042,16 +1046,26 @@ class AutoUpdateGUI(QMainWindow):
         self.update_label.setText('準備更新中 …')
 
         def work():
+            ready = False
             try:
-                prepare_update(self._UPDATE_WAIT_S)
+                ready = prepare_update(self._UPDATE_WAIT_S)
+            except Exception:  # noqa: BLE001
+                log.exception('prepare_update failed')
             finally:
-                self.signals.update_ready.emit()
+                self.signals.update_ready.emit(ready)
         threading.Thread(target=work, daemon=True).start()
 
-    def _slot_update_ready(self):
-        """GUI thread: the updater refresh is settled (or gave up); launch the updater."""
+    def _slot_update_ready(self, ready=True):
+        """GUI thread: the updater refresh is settled (ready) or stuck; launch the updater or give up."""
         if not self.__dict__.get('_update_pending') or self.__dict__.get('_update_launched'):
             return
+        if QApplication.activeModalWidget() is not None:
+            # a dialog is open (e.g. the close-window question): never launch and quit under it; ask
+            # again shortly (the timer belongs to the window, so it dies if the window closes)
+            QTimer.singleShot(500, self, lambda: self._slot_update_ready(ready))
+            return
+        if not ready:
+            return self._update_abort("請稍後再試", "更新器還在準備中, 請重新開啟 DV Utility 後再按一次「一鍵更新並重啟」。")
         target, updater = self._update_target
         try:
             self._launch_updater(target, updater)

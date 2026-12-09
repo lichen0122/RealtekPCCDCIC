@@ -141,7 +141,12 @@ class _Button:
         self.enabled = v
 
 
+_QUEUE = []
+
+
 class _Signal:
+    """Like a queued Qt connection: emit() from any thread, the slot runs on the main thread when
+    _wait pumps the queue."""
     def __init__(self):
         self.slots = []
 
@@ -150,7 +155,7 @@ class _Signal:
 
     def emit(self, *a):
         for fn in self.slots:
-            fn(*a)
+            _QUEUE.append((fn, a))
 
 
 def _gui(monkeypatch, tmp_path, info, packaged=False):
@@ -173,14 +178,21 @@ def _gui(monkeypatch, tmp_path, info, packaged=False):
     monkeypatch.setattr(dv_utility.subprocess, 'Popen', lambda args, **k: launched.append(args))
     monkeypatch.setattr(dv_utility, '_updater_refresh', None)
     monkeypatch.setattr(dv_utility, '_updater_refresh_result', 'current')
+    monkeypatch.setattr(dv_utility.QApplication, 'activeModalWidget', staticmethod(lambda: None))
+    _QUEUE.clear()
     return dv_utility, inst, launched, quit_calls
 
 
 def _wait(cond, timeout=5):
     end = time.time() + timeout
-    while not cond() and time.time() < end:
+    while time.time() < end:
+        while _QUEUE:
+            fn, a = _QUEUE.pop(0)
+            assert threading.current_thread() is threading.main_thread()
+            fn(*a)
+        if cond():
+            break
         time.sleep(0.02)
-    time.sleep(0.05)
     return cond()
 
 
@@ -222,16 +234,32 @@ def test_waits_for_the_refresh_off_the_gui_thread_and_two_clicks_launch_once(mon
     assert len(launched) == 1
 
 
-def test_a_stuck_refresh_still_launches_after_the_wait(monkeypatch, tmp_path):
+def test_a_stuck_refresh_launches_nothing_and_says_so(monkeypatch, tmp_path):
     dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO), packaged=True)
     monkeypatch.setattr(dvu, '_updater_refresh_result', None)       # still running
     monkeypatch.setattr(dvu, '_updater_refresh', _running(5))
     monkeypatch.setattr(inst, '_UPDATE_WAIT_S', 0.3, raising=False)
-    started = []
+    started, boxes = [], []
     monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: started.append(k))
+    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a[1]))
     inst.on_update_clicked()
-    assert _wait(lambda: launched)
-    assert started == []                              # no retry beside the running one
+    assert _wait(lambda: boxes)
+    assert boxes == ['請稍後再試'] and launched == [] and started == []
+    assert inst.update_button.enabled
+
+
+def test_no_launch_while_a_dialog_is_open(monkeypatch, tmp_path):
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, dict(INFO))
+    modal = [object()]
+    monkeypatch.setattr(dvu.QApplication, 'activeModalWidget', staticmethod(lambda: modal[0]))
+    later = []
+    monkeypatch.setattr(dvu, 'QTimer', type('T', (), {'singleShot': staticmethod(lambda ms, ctx, fn: later.append(fn))}))
+    inst.on_update_clicked()
+    _wait(lambda: later)
+    assert launched == [] and later
+    modal[0] = None                                    # the dialog closed
+    later.pop()()
+    assert len(launched) == 1
 
 
 def test_failed_refresh_is_retried_in_the_worker_before_launch(monkeypatch, tmp_path):
