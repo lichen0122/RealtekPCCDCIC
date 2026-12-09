@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 
 import requests
@@ -173,6 +174,7 @@ def legacy_zip_url(info):
 
 
 UPDATER_NAME = 'dv_updater.exe'
+UPDATER_BUNDLED_NAME = 'dv_updater.bin'   # inside DV_Utility.exe; not .exe, which Nuitka treats as a binary
 
 
 def file_version(path):
@@ -212,7 +214,7 @@ def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, l
     An update swaps only DV_Utility.exe, so without this the updater stays whatever the first
     install brought, and an updater from before 2026-11-23 cannot download from the RT NAS
     (12-09: such an updater failed on every update). The copy is written beside the target,
-    checked against the bundled file's sha256, then moved over it, so a cut-off copy never becomes
+    checked against the bundled file's sha256 (a temp name of its own), then moved over it, so a cut-off copy never becomes
     the updater. The updater that just relaunched DV_Utility may still hold its file for a moment:
     try a few times. Returns 'replaced', 'current', 'missing' (no bundled copy) or 'failed'."""
     version_of = version_of or file_version
@@ -223,10 +225,20 @@ def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, l
     target = os.path.join(os.path.dirname(exe), UPDATER_NAME)
     if os.path.isfile(target) and version_of(target) >= version_of(bundled):
         return 'current'
-    tmp = target + '.new'
+    folder = os.path.dirname(target)
+    for old in os.listdir(folder):      # copies a killed run left behind (not one still being written)
+        if old.startswith('dv_updater.') and old.endswith('.new'):
+            try:
+                if time.time() - os.path.getmtime(os.path.join(folder, old)) > 600:
+                    os.remove(os.path.join(folder, old))
+            except OSError:
+                pass
     want = _sha256(bundled)
+    err, tmp = None, None
     for i in range(attempts):
         try:
+            fd, tmp = tempfile.mkstemp(prefix='dv_updater.', suffix='.new', dir=folder)
+            os.close(fd)        # a name of its own: two DV_Utility starting together never share a copy
             shutil.copyfile(bundled, tmp)
             if _sha256(tmp) != want:
                 raise OSError('copy does not match the bundled updater')
@@ -235,11 +247,12 @@ def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, l
             return 'replaced'
         except OSError as e:
             err = e
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
             time.sleep(delay * (i + 1))
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
     say(f'updater refresh failed after {attempts} tries: {err!r}')
     return 'failed'
 

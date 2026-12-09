@@ -3,6 +3,14 @@
 12-09: an update swaps only DV_Utility.exe, so a 10-14 updater stayed and failed on every
 sftp:// release. No Windows version resources here: version_of is replaced.
 """
+import os
+import shutil
+import sys
+import threading
+import time
+
+import pytest
+
 import update_check as uc
 
 
@@ -39,9 +47,6 @@ def test_missing_updater_is_put_in_place(tmp_path):
     exe, b = _setup(tmp_path, disk=None)
     assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((0, 0, 0, 0), (2026, 12, 8, 0))) == 'replaced'
     assert (exe.parent / 'dv_updater.exe').read_bytes() == b'NEW-UPD'
-
-
-import pytest
 
 
 @pytest.mark.parametrize('disk', [(2026, 12, 8, 0), (2027, 1, 1, 0)])
@@ -84,8 +89,74 @@ def test_a_bad_copy_never_becomes_the_updater(tmp_path, monkeypatch):
     assert (exe.parent / 'dv_updater.exe').read_bytes() == b'OLD-UPD'
 
 
-def test_file_version_reads_a_real_exe():
-    import sys
+def test_file_version_reads_a_real_exe_under_any_name(tmp_path):
     v = uc.file_version(sys.executable)
     assert isinstance(v, tuple) and len(v) == 4 and v > (0, 0, 0, 0)
+    b = tmp_path / 'dv_updater.bin'                 # the bundled copy is not named .exe
+    shutil.copyfile(sys.executable, b)
+    assert uc.file_version(b) == v
     assert uc.file_version(__file__) == (0, 0, 0, 0)
+
+
+def test_zero_attempts_returns_failed(tmp_path):
+    exe, b = _setup(tmp_path)
+    assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((1, 0, 0, 0), (2, 0, 0, 0)),
+                              attempts=0) == 'failed'
+
+
+def test_temp_copies_have_names_of_their_own_and_stale_ones_go(tmp_path, monkeypatch):
+    exe, b = _setup(tmp_path)
+    stale = exe.parent / 'dv_updater.abc.new'
+    stale.write_bytes(b'x')
+    old = time.time() - 3600
+    os.utime(stale, (old, old))
+    fresh = exe.parent / 'dv_updater.def.new'      # another instance's copy in progress
+    fresh.write_bytes(b'y')
+    seen = []
+    real = shutil.copyfile
+    monkeypatch.setattr(uc.shutil, 'copyfile', lambda s, d: seen.append(d) or real(s, d))
+    assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((1, 0, 0, 0), (2, 0, 0, 0))) == 'replaced'
+    assert not stale.exists() and fresh.exists()
+    assert seen and os.path.basename(seen[0]) not in ('dv_updater.exe.new', 'dv_updater.def.new')
+
+
+# -- DV_Utility: the update button launches the refreshed updater ------------------------------
+
+def _gui(monkeypatch, tmp_path, info):
+    import dv_utility
+    exe = tmp_path / 'DV_Utility.exe'
+    exe.write_bytes(b'APP')
+    (tmp_path / 'dv_updater.exe').write_bytes(b'UPD')
+    inst = dv_utility.AutoUpdateGUI.__new__(dv_utility.AutoUpdateGUI)
+    inst._update_info = info
+    quit_calls = []
+    inst.app = type('A', (), {'quit': lambda self: quit_calls.append(1)})()
+    monkeypatch.setattr(uc, 'launcher_exe', lambda: str(exe))
+    launched = []
+    monkeypatch.setattr(dv_utility.subprocess, 'Popen', lambda args, **k: launched.append(args))
+    return dv_utility, inst, launched, quit_calls
+
+
+def _arg(args, name):
+    return args[args.index(name) + 1]
+
+
+def test_update_hands_old_updaters_the_gcs_zip(monkeypatch, tmp_path):
+    info = {'version': 'v20261210', 'zip_url': 'sftp://rt-nas.realsil.com.cn/x/DV_Utility.zip', 'sha256': 'abc',
+            'gcs_zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'}
+    dvu, inst, launched, quit_calls = _gui(monkeypatch, tmp_path, info)
+    inst.on_update_clicked()
+    assert _arg(launched[0], '--zip-url') == uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'
+    assert _arg(launched[0], '--sha256') == 'abc' and quit_calls == [1]
+
+
+def test_update_waits_for_the_refresh(monkeypatch, tmp_path):
+    info = {'version': 'v20261210', 'zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip', 'sha256': 'abc'}
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, info)
+    order = []
+    t = threading.Thread(target=lambda: (time.sleep(0.3), order.append('refreshed')))
+    t.start()
+    monkeypatch.setattr(dvu, '_updater_refresh', t)
+    monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
+    inst.on_update_clicked()
+    assert order == ['refreshed', 'launched']

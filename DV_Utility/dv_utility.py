@@ -215,6 +215,28 @@ def _read_app_version():
         return 'vUNKNOWN'
 
 
+_updater_refresh = None     # the start-up refresh_updater thread; on_update_clicked waits for it
+
+
+def start_updater_refresh():
+    """Put the signed updater built into this exe beside it when the one there is older (an update
+    swaps only DV_Utility.exe, so the updater otherwise stays whatever the first install brought).
+    In the background: the old updater that just relaunched us may still hold its file."""
+    global _updater_refresh
+    if not update_check._is_packaged():
+        return None
+
+    def run():
+        try:
+            r = update_check.refresh_updater(get_bundled_path(update_check.UPDATER_BUNDLED_NAME), log=log.info)
+            log.info('updater check: %s', r)
+        except Exception:
+            log.exception('refresh_updater failed (non-fatal)')
+    _updater_refresh = threading.Thread(target=run, daemon=True)
+    _updater_refresh.start()
+    return _updater_refresh
+
+
 class WorkerSignals(QObject):
     update_status      = Signal(str)
     update_progress    = Signal(float, float)
@@ -968,13 +990,16 @@ class AutoUpdateGUI(QMainWindow):
             QMessageBox.warning(self, "無法更新",
                                 "此為開發模式或找不到可更新的執行檔 (需打包後執行)。")
             return
+        if _updater_refresh is not None and _updater_refresh.is_alive():
+            _updater_refresh.join(timeout=30)     # launch the refreshed updater, not the old one
         updater = os.path.join(os.path.dirname(target), 'dv_updater.exe')
         if not os.path.isfile(updater):
             QMessageBox.warning(self, "無法更新", f"找不到更新器:\n{updater}")
             return
         legacy_url = update_check.legacy_zip_url(info)   # only updaters from before 11-23 use it
         if rtnas.is_sftp_url(legacy_url):
-            log.warning('update: no GCS copy of %s to hand an old updater (it reads only https)', info.get('version'))
+            log.info('update: no GCS copy of %s known; an updater older than 2026-11-23 would fail on the NAS URL',
+                     info.get('version'))
         args = [
             updater,
             '--version', info.get('version', ''),
@@ -1932,16 +1957,8 @@ if __name__ == "__main__":
     except Exception:
         log.exception('cleanup_stale_backup failed (non-fatal)')
 
-    # 主程式內建 (已簽章) 的 dv_updater.exe 比磁碟上那顆新就換上 (更新只換 DV_Utility.exe, 更新器
-    # 否則永遠停在第一次安裝的版本); 背景執行, 剛重啟我們的舊更新器可能還鎖著檔案
-    if update_check._is_packaged():
-        def _refresh_updater():
-            try:
-                r = update_check.refresh_updater(get_bundled_path(update_check.UPDATER_NAME), log=log.info)
-                log.info('updater check: %s', r)
-            except Exception:
-                log.exception('refresh_updater failed (non-fatal)')
-        threading.Thread(target=_refresh_updater, daemon=True).start()
+    # 主程式內建 (已簽章) 的更新器比磁碟上那顆新就換上 (背景; 按「更新」會先等它做完)
+    start_updater_refresh()
 
     # Windows 工作列圖示需要設定 AppUserModelID
     windll.shell32.SetCurrentProcessExplicitAppUserModelID('Realtek.PCDV.DVUtility')

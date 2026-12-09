@@ -415,7 +415,14 @@ def main(sign_ctc=True, rebuild_updater=False):
         built_updater = reused_updater
     else:
         built_updater = _build_updater(tmp_ico, num_version)
+        # 第一次 CTC 送簽 (只有更新器重 build 時才有): 主程式要內建已簽的這顆, 所以它得先簽;
+        # 主程式 build 完還有第二次送簽 (再一次 OPSWAT + FEDEX 核准)。
+        print('更新器先送 CTC 簽章; 主程式 build 完會再送簽一次 (FEDEX 會有兩次核准)')
         _sign_both(None, built_updater, sign_ctc)
+        # 簽完立刻記下: 之後主程式 build 失敗重跑時沿用這顆, 不必再送簽一次
+        shutil.copy2(built_updater, _signed_updater)
+        if sign_ctc:   # 只有 CTC 簽過的才值得沿用
+            write_updater_stamp(updater_fp, app_version)
         if not os.path.exists(tmp_ico):        # _build_updater 用完會刪掉圖示
             make_ico_from_png(_png, tmp_ico)
 
@@ -433,7 +440,7 @@ def main(sign_ctc=True, rebuild_updater=False):
         f'--windows-icon-from-ico={tmp_ico}',
         f'--include-data-files={_png}=realtek.png',
         f'--include-data-files={_verfile}=version.json',   # 把進版後的 version.json 一起打包
-        f'--include-data-files={built_updater}={UPDATER_NAME}.exe',   # 已簽的更新器 (refresh_updater)
+        f'--include-data-files={built_updater}={UPDATER_NAME}.bin',   # 已簽的更新器 (refresh_updater); .bin: Nuitka 不把它當 binary 處理
         '--include-module=_runtime_blob',
         '--assume-yes-for-downloads',
         f'--jobs={NUITKA_JOBS}',
@@ -468,10 +475,6 @@ def main(sign_ctc=True, rebuild_updater=False):
     shutil.copy2(built_exe, os.path.join(OUTPUT_NAME, f'{OUTPUT_NAME}.exe'))
     shutil.copy2(built_exe, f'{OUTPUT_NAME}.exe')
     shutil.copy2(built_updater, os.path.join(OUTPUT_NAME, f'{UPDATER_NAME}.exe'))
-    if not reused_updater:
-        shutil.copy2(built_updater, _signed_updater)
-        if sign_ctc:   # 只有 CTC 簽過的才值得沿用
-            write_updater_stamp(updater_fp, app_version)
 
     # -- zip (含 DV_Utility.exe + dv_updater.exe) ----------------------------
     zip_path = f'{OUTPUT_NAME}.zip'
