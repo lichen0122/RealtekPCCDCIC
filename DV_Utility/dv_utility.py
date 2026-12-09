@@ -1067,7 +1067,7 @@ class AutoUpdateGUI(QMainWindow):
             return
         if not self.isVisible():
             log.info('update: window closed while the update was starting; not launching')
-            self._update_pending = False
+            self._update_reset()
             return
         if QApplication.activeModalWidget() is not None:
             # a dialog is open (e.g. the close-window question): never launch and quit under it
@@ -1078,8 +1078,8 @@ class AutoUpdateGUI(QMainWindow):
                 log.info('update: waiting for the open dialog before launching the updater')
             QTimer.singleShot(500, self, lambda: self._slot_update_ready(answer, tries + 1))
             return
+        self._update_was_stuck = answer == 'stuck'   # only the next click gives up waiting
         if answer == 'stuck':
-            self._update_was_stuck = True       # the next click launches the updater there
             return self._update_abort("請稍後再試", "更新器還在準備中, 請過幾秒再按一次「一鍵更新並重啟」。")
         target, updater = self._update_target
         try:
@@ -1089,10 +1089,14 @@ class AutoUpdateGUI(QMainWindow):
             if not self._update_launched and self._update_pending:   # not aborted already
                 self._update_abort("無法更新", f"準備更新時發生錯誤:\n{e}")
 
-    def _update_abort(self, title, text):
+    def _update_reset(self):
+        """Before a launch only: the button and the banner as they were before the click."""
         self._update_pending = False
         self.update_button.setEnabled(True)
         self.update_label.setText(self.__dict__.get('_update_label_text', ''))
+
+    def _update_abort(self, title, text):
+        self._update_reset()
         QMessageBox.warning(self, title, text)
 
     def _launch_updater(self, target, updater):

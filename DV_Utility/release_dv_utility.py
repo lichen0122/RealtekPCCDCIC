@@ -414,11 +414,21 @@ def main(sign_ctc=True, rebuild_updater=False):
         print(f'dv_updater.exe 輸入未變, 沿用上一版已簽的 {reused_updater} (不重 build, 不送簽)')
         built_updater = reused_updater
     else:
-        built_updater = _build_updater(tmp_ico, num_version)
+        try:
+            built_updater = _build_updater(tmp_ico, num_version)
+        except BaseException:
+            if os.path.exists(_rt_copy):       # the main build's finally never runs
+                os.remove(_rt_copy)
+            raise
         # First CTC round (only when the updater is rebuilt): DV_Utility.exe bundles the signed
         # updater, so it is signed before the main build; the main exe gets a second round.
         print('更新器先送 CTC 簽章; 主程式 build 完會再送簽一次 (FEDEX 會有兩次核准)')
-        _sign_both(None, built_updater, sign_ctc)
+        try:
+            _sign_both(None, built_updater, sign_ctc)
+        except BaseException:
+            if os.path.exists(_rt_copy):
+                os.remove(_rt_copy)
+            raise
         # Stamp it now: when the main build fails, the rerun reuses this signed updater instead of a
         # second approval. Its stamp then names a version that was never published; that is accepted.
         shutil.copy2(built_updater, _signed_updater)

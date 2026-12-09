@@ -292,7 +292,8 @@ def test_closed_window_launches_nothing(monkeypatch, tmp_path):
     inst.isVisible = lambda: False
     inst.on_update_clicked()
     _wait(lambda: False, timeout=0.5)
-    assert launched == []
+    assert launched == [] and inst.update_button.enabled
+    assert inst.update_label.text() == '發現新版本 v20261210'
 
 
 def test_failed_refresh_is_retried_in_the_worker_before_launch(monkeypatch, tmp_path):
