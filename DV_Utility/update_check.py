@@ -1,13 +1,16 @@
 """DV_Utility 更新檢查 (供主程式使用)。
 
-只做「純 JSON 讀取 + 版本比對」——沒有下載 PE / 換檔 / 執行子程序等會被防毒判毒的行為。
-真正的下載換裝重啟由獨立的 dv_updater.exe 負責。
+只做「純 JSON 讀取 + 版本比對」——沒有下載 PE / 執行子程序等會被防毒判毒的行為。
+真正的下載換裝重啟由獨立的 dv_updater.exe 負責; 唯一寫的 exe 是把主程式內建 (已簽章) 的
+dv_updater.exe 換到磁碟上較舊的那顆 (refresh_updater)。
 """
 
 import json
 import os
 import re
+import shutil
 import sys
+import time
 
 import requests
 
@@ -170,25 +173,75 @@ def legacy_zip_url(info):
 
 
 UPDATER_NAME = 'dv_updater.exe'
-STAGED_UPDATER_NAME = 'dv_updater.update.new'
 
 
-def install_staged_updater(exe=None):
-    """Put the dv_updater.exe that the last update staged (dv_updater.update.new, written by
-    dv_updater from the release zip) in place. Called at start-up: the updater has exited by
-    then, so its file is free. Best effort; returns True when an updater was replaced."""
-    exe = exe or launcher_exe()
-    if not exe:
-        return False
-    folder = os.path.dirname(exe)
-    staged = os.path.join(folder, STAGED_UPDATER_NAME)
-    if not os.path.isfile(staged):
-        return False
+def file_version(path):
+    """Windows file version of an exe as a 4-tuple, (0, 0, 0, 0) when it has none or cannot be read."""
     try:
-        os.replace(staged, os.path.join(folder, UPDATER_NAME))
-        return True
+        import ctypes
+        from ctypes import wintypes
+        ver = ctypes.windll.version
+        size = ver.GetFileVersionInfoSizeW(str(path), None)
+        if not size:
+            return (0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(str(path), 0, size, buf):
+            return (0, 0, 0, 0)
+        ptr, n = ctypes.c_void_p(), wintypes.UINT()
+        if not ver.VerQueryValueW(buf, '\\', ctypes.byref(ptr), ctypes.byref(n)) or not n.value:
+            return (0, 0, 0, 0)
+        ms, ls = ctypes.cast(ptr, ctypes.POINTER(wintypes.DWORD * 13)).contents[2:4]  # dwFileVersionMS/LS
+        return (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+    except Exception:  # noqa: BLE001 - not Windows, not an exe, no version resource
+        return (0, 0, 0, 0)
+
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, log=None):
+    """Replace the dv_updater.exe beside DV_Utility.exe with the copy built into this DV_Utility.exe
+    when the one on disk is older (its file version; none = oldest); never a downgrade.
+
+    An update swaps only DV_Utility.exe, so without this the updater stays whatever the first
+    install brought, and an updater from before 2026-11-23 cannot download from the RT NAS
+    (12-09: such an updater failed on every update). The copy is written beside the target,
+    checked against the bundled file's sha256, then moved over it, so a cut-off copy never becomes
+    the updater. The updater that just relaunched DV_Utility may still hold its file for a moment:
+    try a few times. Returns 'replaced', 'current', 'missing' (no bundled copy) or 'failed'."""
+    version_of = version_of or file_version
+    say = log or (lambda m: None)
+    exe = exe or launcher_exe()
+    if not exe or not bundled or not os.path.isfile(bundled):
+        return 'missing'
+    target = os.path.join(os.path.dirname(exe), UPDATER_NAME)
+    if os.path.isfile(target) and version_of(target) >= version_of(bundled):
+        return 'current'
+    tmp = target + '.new'
+    want = _sha256(bundled)
+    for i in range(attempts):
+        try:
+            shutil.copyfile(bundled, tmp)
+            if _sha256(tmp) != want:
+                raise OSError('copy does not match the bundled updater')
+            os.replace(tmp, target)
+            say(f'updater refreshed: {target} -> {".".join(map(str, version_of(target)))}')
+            return 'replaced'
+        except OSError as e:
+            err = e
+            time.sleep(delay * (i + 1))
+    try:
+        os.remove(tmp)
     except OSError:
-        return False        # still locked: try again at the next start
+        pass
+    say(f'updater refresh failed after {attempts} tries: {err!r}')
+    return 'failed'
 
 
 def cleanup_stale_backup():

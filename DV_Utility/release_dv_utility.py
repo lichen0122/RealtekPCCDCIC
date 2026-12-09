@@ -403,6 +403,22 @@ def main(sign_ctc=True, rebuild_updater=False):
     tmp_ico = os.path.join(_here, '_build_icon.ico')
     make_ico_from_png(_png, tmp_ico)
 
+    # -- build 更新器 (dv_updater.exe; Nuitka onefile, 溫和版) --------------
+    #    輸入沒變 (dv_updater.py / icon / Nuitka / Python) 就沿用上一版已簽好的那顆,
+    #    免一次 build + CTC 送簽; --rebuild-updater 強制重做。
+    #    先於主程式 build 並簽好: 主程式內建這顆已簽的更新器, 啟動時換掉磁碟上較舊的那顆
+    #    (update_check.refresh_updater; 更新只換 DV_Utility.exe, 更新器否則永遠不會變)。
+    updater_fp = updater_fingerprint()
+    reused_updater = None if rebuild_updater else reusable_updater(updater_fp)
+    if reused_updater:
+        print(f'dv_updater.exe 輸入未變, 沿用上一版已簽的 {reused_updater} (不重 build, 不送簽)')
+        built_updater = reused_updater
+    else:
+        built_updater = _build_updater(tmp_ico, num_version)
+        _sign_both(None, built_updater, sign_ctc)
+        if not os.path.exists(tmp_ico):        # _build_updater 用完會刪掉圖示
+            make_ico_from_png(_png, tmp_ico)
+
     # -- build (Nuitka onefile + 快取解壓) ------------------------------------
     cmd = [
         sys.executable, '-m', 'nuitka',
@@ -417,6 +433,7 @@ def main(sign_ctc=True, rebuild_updater=False):
         f'--windows-icon-from-ico={tmp_ico}',
         f'--include-data-files={_png}=realtek.png',
         f'--include-data-files={_verfile}=version.json',   # 把進版後的 version.json 一起打包
+        f'--include-data-files={built_updater}={UPDATER_NAME}.exe',   # 已簽的更新器 (refresh_updater)
         '--include-module=_runtime_blob',
         '--assume-yes-for-downloads',
         f'--jobs={NUITKA_JOBS}',
@@ -441,19 +458,9 @@ def main(sign_ctc=True, rebuild_updater=False):
     #    都帶同一份簽章。未設定憑證則自動略過 (見 sign_exe)。
     built_exe = os.path.join('dist', f'{OUTPUT_NAME}.exe')
 
-    # -- build 更新器 (dv_updater.exe; Nuitka onefile, 溫和版) --------------
-    #    輸入沒變 (dv_updater.py / icon / Nuitka / Python) 就沿用上一版已簽好的那顆,
-    #    免一次 build + CTC 送簽; --rebuild-updater 強制重做。
-    updater_fp = updater_fingerprint()
-    reused_updater = None if rebuild_updater else reusable_updater(updater_fp)
-    if reused_updater:
-        print(f'dv_updater.exe 輸入未變, 沿用上一版已簽的 {reused_updater} (不重 build, 不送簽)')
-        built_updater = reused_updater
-    else:
-        built_updater = _build_updater(tmp_ico, num_version)
-
     # 簽章: 預設走 CTC (hsm-cli); --no-sign-ctc 則退回 signtool sign_exe (未設憑證則略過)。
-    _sign_both(built_exe, None if reused_updater else built_updater, sign_ctc)
+    #    更新器已在主程式 build 前簽好 (它被打包進主程式)。
+    _sign_both(built_exe, None, sign_ctc)
 
     # -- package -------------------------------------------------------------
     shutil.rmtree(OUTPUT_NAME, ignore_errors=True)

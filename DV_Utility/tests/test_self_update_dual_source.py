@@ -301,5 +301,5 @@ def test_legacy_zip_url_keeps_a_gcs_pick():
 
 def test_app_hands_the_legacy_url_to_the_updater():
     src = open(uc.__file__.replace('update_check.py', 'dv_utility.py'), encoding='utf-8').read()
-    assert "'--zip-url', update_check.legacy_zip_url(info)" in src
-    assert 'update_check.install_staged_updater()' in src
+    assert "legacy_url = update_check.legacy_zip_url(info)" in src and "'--zip-url', legacy_url," in src
+    assert 'update_check.refresh_updater(get_bundled_path(update_check.UPDATER_NAME)' in src

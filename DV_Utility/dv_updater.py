@@ -117,28 +117,6 @@ def extract_main_exe(zip_path, dest_exe):
             shutil.copyfileobj(src, dst)
 
 
-def stage_updater(zip_path, target_exe, log=None):
-    """Copy the release's dv_updater.exe next to target as dv_updater.update.new; DV_Utility puts it
-    in place at its next start (update_check.install_staged_updater), once this updater has
-    exited. Without it the updater would never change: an update swaps only DV_Utility.exe.
-    Best effort: a zip without an updater, or a write error, leaves the current one."""
-    staged = os.path.join(os.path.dirname(target_exe), update_check.STAGED_UPDATER_NAME)
-    try:
-        with zipfile.ZipFile(zip_path) as z:
-            name = next((n for n in z.namelist()
-                         if n.lower().rstrip('/').endswith(update_check.UPDATER_NAME)), None)
-            if name is None:
-                return False
-            with z.open(name) as src, open(staged, 'wb') as dst:
-                shutil.copyfileobj(src, dst)
-        return True
-    except Exception as e:  # noqa: BLE001 - the app update itself already succeeded
-        _remove_quiet(staged)
-        if log:
-            log(f'staging the new updater failed: {e!r}')
-        return False
-
-
 def swap_with_backup(target_exe, new_exe, attempts=20, delay=0.3):
     """舊檔改 .bak -> 新檔就位; 帶退避重試 (等主程式退出釋放檔案鎖)。
 
@@ -204,7 +182,6 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
     work_dir = os.path.dirname(target)
     part = os.path.join(work_dir, 'DV_Utility.update.part')   # 下載暫存 (同磁碟區)
     new_exe = os.path.join(work_dir, 'DV_Utility.update.new')  # 解壓出的新 exe (同磁碟區)
-    staged = os.path.join(work_dir, update_check.STAGED_UPDATER_NAME)
     _remove_quiet(part, new_exe)
     try:
         status('讀取版本資訊 …')
@@ -231,7 +208,6 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
                 (download or download_zip)(info, part, progress_cb=progress)
                 status('安裝中 …')
                 extract_main_exe(part, new_exe)
-                stage_updater(part, target, log=lambda m: _log(target, m))
                 _remove_quiet(part)
                 swap_with_backup(target, new_exe)
                 return version
@@ -248,11 +224,10 @@ def run_update(target, status, progress, *, fetch_manifest=None, download=None,
             (download or download_zip)(info, part, progress_cb=progress)
         status('安裝中 …')
         extract_main_exe(part, new_exe)
-        stage_updater(part, target, log=lambda m: _log(target, m))
         _remove_quiet(part)
         swap_with_backup(target, new_exe)
     except Exception:
-        _remove_quiet(part, new_exe, staged)     # a failed update installs no new updater either
+        _remove_quiet(part, new_exe)
         bak = target + '.bak'
         if not os.path.isfile(target) and os.path.isfile(bak):
             try:

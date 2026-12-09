@@ -972,10 +972,13 @@ class AutoUpdateGUI(QMainWindow):
         if not os.path.isfile(updater):
             QMessageBox.warning(self, "無法更新", f"找不到更新器:\n{updater}")
             return
+        legacy_url = update_check.legacy_zip_url(info)   # only updaters from before 11-23 use it
+        if rtnas.is_sftp_url(legacy_url):
+            log.warning('update: no GCS copy of %s to hand an old updater (it reads only https)', info.get('version'))
         args = [
             updater,
             '--version', info.get('version', ''),
-            '--zip-url', update_check.legacy_zip_url(info),   # only updaters from before 11-23 use it
+            '--zip-url', legacy_url,
             '--sha256', info.get('sha256', ''),
             '--target', target,
             '--parent-pid', str(os.getpid()),
@@ -1929,12 +1932,16 @@ if __name__ == "__main__":
     except Exception:
         log.exception('cleanup_stale_backup failed (non-fatal)')
 
-    # 上次更新從 zip 帶來的新 dv_updater.exe (dv_updater.update.new): 更新器已退出, 換上它
-    try:
-        if update_check.install_staged_updater():
-            log.info('installed the updater staged by the last update')
-    except Exception:
-        log.exception('install_staged_updater failed (non-fatal)')
+    # 主程式內建 (已簽章) 的 dv_updater.exe 比磁碟上那顆新就換上 (更新只換 DV_Utility.exe, 更新器
+    # 否則永遠停在第一次安裝的版本); 背景執行, 剛重啟我們的舊更新器可能還鎖著檔案
+    if update_check._is_packaged():
+        def _refresh_updater():
+            try:
+                r = update_check.refresh_updater(get_bundled_path(update_check.UPDATER_NAME), log=log.info)
+                log.info('updater check: %s', r)
+            except Exception:
+                log.exception('refresh_updater failed (non-fatal)')
+        threading.Thread(target=_refresh_updater, daemon=True).start()
 
     # Windows 工作列圖示需要設定 AppUserModelID
     windll.shell32.SetCurrentProcessExplicitAppUserModelID('Realtek.PCDV.DVUtility')
