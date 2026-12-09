@@ -406,8 +406,8 @@ def main(sign_ctc=True, rebuild_updater=False):
     # -- build 更新器 (dv_updater.exe; Nuitka onefile, 溫和版) --------------
     #    輸入沒變 (dv_updater.py / icon / Nuitka / Python) 就沿用上一版已簽好的那顆,
     #    免一次 build + CTC 送簽; --rebuild-updater 強制重做。
-    #    先於主程式 build 並簽好: 主程式內建這顆已簽的更新器, 啟動時換掉磁碟上較舊的那顆
-    #    (update_check.refresh_updater; 更新只換 DV_Utility.exe, 更新器否則永遠不會變)。
+    #    Built and signed before the main build: DV_Utility.exe bundles it and puts it in place of an
+    #    older one at start-up (update_check.refresh_updater); an update swaps only DV_Utility.exe.
     updater_fp = updater_fingerprint()
     reused_updater = None if rebuild_updater else reusable_updater(updater_fp)
     if reused_updater:
@@ -415,15 +415,16 @@ def main(sign_ctc=True, rebuild_updater=False):
         built_updater = reused_updater
     else:
         built_updater = _build_updater(tmp_ico, num_version)
-        # 第一次 CTC 送簽 (只有更新器重 build 時才有): 主程式要內建已簽的這顆, 所以它得先簽;
-        # 主程式 build 完還有第二次送簽 (再一次 OPSWAT + FEDEX 核准)。
+        # First CTC round (only when the updater is rebuilt): DV_Utility.exe bundles the signed
+        # updater, so it is signed before the main build; the main exe gets a second round.
         print('更新器先送 CTC 簽章; 主程式 build 完會再送簽一次 (FEDEX 會有兩次核准)')
         _sign_both(None, built_updater, sign_ctc)
-        # 簽完立刻記下: 之後主程式 build 失敗重跑時沿用這顆, 不必再送簽一次
+        # Stamp it now: when the main build fails, the rerun reuses this signed updater instead of a
+        # second approval. Its stamp then names a version that was never published; that is accepted.
         shutil.copy2(built_updater, _signed_updater)
         if sign_ctc:   # 只有 CTC 簽過的才值得沿用
             write_updater_stamp(updater_fp, app_version)
-        if not os.path.exists(tmp_ico):        # _build_updater 用完會刪掉圖示
+        if not os.path.exists(tmp_ico):        # _build_updater removes the icon when done
             make_ico_from_png(_png, tmp_ico)
 
     # -- build (Nuitka onefile + 快取解壓) ------------------------------------
@@ -440,7 +441,7 @@ def main(sign_ctc=True, rebuild_updater=False):
         f'--windows-icon-from-ico={tmp_ico}',
         f'--include-data-files={_png}=realtek.png',
         f'--include-data-files={_verfile}=version.json',   # 把進版後的 version.json 一起打包
-        f'--include-data-files={built_updater}={UPDATER_NAME}.bin',   # 已簽的更新器 (refresh_updater); .bin: Nuitka 不把它當 binary 處理
+        f'--include-data-files={built_updater}={UPDATER_NAME}.bin',   # signed updater for refresh_updater; .bin so Nuitka ships it as plain data
         '--include-module=_runtime_blob',
         '--assume-yes-for-downloads',
         f'--jobs={NUITKA_JOBS}',
@@ -466,7 +467,7 @@ def main(sign_ctc=True, rebuild_updater=False):
     built_exe = os.path.join('dist', f'{OUTPUT_NAME}.exe')
 
     # 簽章: 預設走 CTC (hsm-cli); --no-sign-ctc 則退回 signtool sign_exe (未設憑證則略過)。
-    #    更新器已在主程式 build 前簽好 (它被打包進主程式)。
+    #    The updater was signed before the main build (it is bundled into it).
     _sign_both(built_exe, None, sign_ctc)
 
     # -- package -------------------------------------------------------------

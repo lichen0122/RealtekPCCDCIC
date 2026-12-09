@@ -215,24 +215,32 @@ def _read_app_version():
         return 'vUNKNOWN'
 
 
-_updater_refresh = None     # the start-up refresh_updater thread; on_update_clicked waits for it
+_updater_refresh = None         # the start-up refresh_updater thread
+_updater_refresh_result = None  # its answer: 'replaced' / 'current' / 'missing' / 'failed'
+_REFRESH_OK = ('replaced', 'current')
+
+
+def refresh_updater_now(attempts=5, delay=1.0):
+    """Put the signed updater built into this exe beside it when the one there is older (an update
+    swaps only DV_Utility.exe, so the updater otherwise stays whatever the first install brought)."""
+    global _updater_refresh_result
+    try:
+        _updater_refresh_result = update_check.refresh_updater(
+            get_bundled_path(update_check.UPDATER_BUNDLED_NAME), attempts=attempts, delay=delay, log=log.info)
+    except Exception:
+        log.exception('refresh_updater failed (non-fatal)')
+        _updater_refresh_result = 'failed'
+    log.info('updater check: %s', _updater_refresh_result)
+    return _updater_refresh_result
 
 
 def start_updater_refresh():
-    """Put the signed updater built into this exe beside it when the one there is older (an update
-    swaps only DV_Utility.exe, so the updater otherwise stays whatever the first install brought).
-    In the background: the old updater that just relaunched us may still hold its file."""
+    """refresh_updater_now in the background: the old updater that just relaunched us may still
+    hold its file for a few seconds."""
     global _updater_refresh
     if not update_check._is_packaged():
         return None
-
-    def run():
-        try:
-            r = update_check.refresh_updater(get_bundled_path(update_check.UPDATER_BUNDLED_NAME), log=log.info)
-            log.info('updater check: %s', r)
-        except Exception:
-            log.exception('refresh_updater failed (non-fatal)')
-    _updater_refresh = threading.Thread(target=run, daemon=True)
+    _updater_refresh = threading.Thread(target=refresh_updater_now, daemon=True)
     _updater_refresh.start()
     return _updater_refresh
 
@@ -982,24 +990,37 @@ class AutoUpdateGUI(QMainWindow):
         self._set_note_text(self.update_note_view, note)
         self.update_frame.show()
 
-    def on_update_clicked(self):
-        """啟動 dv_updater.exe (下載/換裝/重啟由它負責), 隨即結束本程式讓它替換。"""
+    def on_update_clicked(self, _waited=0):
+        """啟動 dv_updater.exe (下載/換裝/重啟由它負責), 隨即結束本程式讓它替換。
+        The start-up updater refresh comes first: while it runs, wait without blocking the window
+        (re-check every 300 ms, at most 30 s), so the refreshed updater is the one launched."""
+        if _updater_refresh is not None and _updater_refresh.is_alive() and _waited < 30000:
+            if not _waited:
+                self.update_label.setText('準備更新中 …')
+            QTimer.singleShot(300, lambda: self.on_update_clicked(_waited + 300))
+            return
+        if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK:
+            # the start-up refresh failed, timed out or never ran: the old updater has usually let go of
+            # its file by now, so try once more (a ~30 MB local copy)
+            refresh_updater_now(attempts=2, delay=0.5)
         info = self._update_info
         target = update_check.launcher_exe()
         if not info or not target:
             QMessageBox.warning(self, "無法更新",
                                 "此為開發模式或找不到可更新的執行檔 (需打包後執行)。")
             return
-        if _updater_refresh is not None and _updater_refresh.is_alive():
-            _updater_refresh.join(timeout=30)     # launch the refreshed updater, not the old one
         updater = os.path.join(os.path.dirname(target), 'dv_updater.exe')
         if not os.path.isfile(updater):
             QMessageBox.warning(self, "無法更新", f"找不到更新器:\n{updater}")
             return
         legacy_url = update_check.legacy_zip_url(info)   # only updaters from before 11-23 use it
         if rtnas.is_sftp_url(legacy_url):
-            log.info('update: no GCS copy of %s known; an updater older than 2026-11-23 would fail on the NAS URL',
-                     info.get('version'))
+            if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK:
+                log.warning('update: updater refresh %s and no GCS copy of %s: an updater older than '
+                            '2026-11-23 will fail on the NAS URL', _updater_refresh_result, info.get('version'))
+            else:
+                log.info('update: no GCS copy of %s known (the updater reads the manifest itself)',
+                         info.get('version'))
         args = [
             updater,
             '--version', info.get('version', ''),
@@ -1957,7 +1978,8 @@ if __name__ == "__main__":
     except Exception:
         log.exception('cleanup_stale_backup failed (non-fatal)')
 
-    # 主程式內建 (已簽章) 的更新器比磁碟上那顆新就換上 (背景; 按「更新」會先等它做完)
+    # put the signed updater built into this exe in place when the one on disk is older
+    # (background; the update button waits for it)
     start_updater_refresh()
 
     # Windows 工作列圖示需要設定 AppUserModelID

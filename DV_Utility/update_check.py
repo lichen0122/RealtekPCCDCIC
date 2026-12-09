@@ -207,6 +207,25 @@ def _sha256(path):
     return h.hexdigest()
 
 
+_COPY_RE = re.compile(r'^dv_updater\.(?!exe\.new$)[A-Za-z0-9_]+\.new$')   # mkstemp names only
+
+
+def _remove_stale_copies(folder, max_age=600):
+    """Remove temp copies a killed refresh left behind (older than max_age: not one being written)."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if _COPY_RE.match(name):
+            path = os.path.join(folder, name)
+            try:
+                if time.time() - os.path.getmtime(path) > max_age:
+                    os.remove(path)
+            except OSError:
+                pass
+
+
 def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, log=None):
     """Replace the dv_updater.exe beside DV_Utility.exe with the copy built into this DV_Utility.exe
     when the one on disk is older (its file version; none = oldest); never a downgrade.
@@ -223,16 +242,10 @@ def refresh_updater(bundled, exe=None, version_of=None, attempts=5, delay=1.0, l
     if not exe or not bundled or not os.path.isfile(bundled):
         return 'missing'
     target = os.path.join(os.path.dirname(exe), UPDATER_NAME)
+    folder = os.path.dirname(target)
+    _remove_stale_copies(folder)
     if os.path.isfile(target) and version_of(target) >= version_of(bundled):
         return 'current'
-    folder = os.path.dirname(target)
-    for old in os.listdir(folder):      # copies a killed run left behind (not one still being written)
-        if old.startswith('dv_updater.') and old.endswith('.new'):
-            try:
-                if time.time() - os.path.getmtime(os.path.join(folder, old)) > 600:
-                    os.remove(os.path.join(folder, old))
-            except OSError:
-                pass
     want = _sha256(bundled)
     err, tmp = None, None
     for i in range(attempts):

@@ -150,13 +150,66 @@ def test_update_hands_old_updaters_the_gcs_zip(monkeypatch, tmp_path):
     assert _arg(launched[0], '--sha256') == 'abc' and quit_calls == [1]
 
 
-def test_update_waits_for_the_refresh(monkeypatch, tmp_path):
+class _Label:
+    def __init__(self):
+        self.text = ''
+
+    def setText(self, t):
+        self.text = t
+
+
+def test_update_waits_for_the_refresh_without_blocking(monkeypatch, tmp_path):
     info = {'version': 'v20261210', 'zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip', 'sha256': 'abc'}
     dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, info)
-    order = []
+    inst.update_label = _Label()
+    order, timers = [], []
     t = threading.Thread(target=lambda: (time.sleep(0.3), order.append('refreshed')))
     t.start()
     monkeypatch.setattr(dvu, '_updater_refresh', t)
     monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
+
+    class Timer:      # the Qt event loop: run each re-check after its delay
+        @staticmethod
+        def singleShot(ms, fn):
+            timers.append(ms)
+            time.sleep(ms / 1000)
+            fn()
+    monkeypatch.setattr(dvu, 'QTimer', Timer)
     inst.on_update_clicked()
     assert order == ['refreshed', 'launched']
+    assert timers and all(ms == 300 for ms in timers)       # never one long blocking wait
+    assert inst.update_label.text == '準備更新中 …'
+
+
+def test_failed_start_up_refresh_is_tried_again_before_launch(monkeypatch, tmp_path):
+    info = {'version': 'v20261210', 'zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip', 'sha256': 'abc'}
+    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, info)
+    order = []
+    monkeypatch.setattr(uc, '_is_packaged', lambda: True)
+    monkeypatch.setattr(dvu, '_updater_refresh', None)
+    monkeypatch.setattr(dvu, '_updater_refresh_result', 'failed')
+    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: order.append(('refresh', k)) or 'replaced')
+    monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
+    inst.on_update_clicked()
+    assert order[0][0] == 'refresh' and order[1] == 'launched'
+
+
+def test_stale_copy_cleanup_runs_even_when_current_and_spares_other_names(tmp_path):
+    exe, b = _setup(tmp_path)
+    old = time.time() - 3600
+    mine = exe.parent / 'dv_updater.k3j_9x.new'
+    other = exe.parent / 'dv_updater.exe.new'        # the fixed name an older build might use
+    for f in (mine, other):
+        f.write_bytes(b'x')
+        os.utime(f, (old, old))
+    assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((3, 0, 0, 0), (2, 0, 0, 0))) == 'current'
+    assert not mine.exists() and other.exists()
+
+
+def test_unlistable_folder_still_returns_an_answer(tmp_path, monkeypatch):
+    exe, b = _setup(tmp_path)
+
+    def denied(p):
+        raise PermissionError('no listing')
+    monkeypatch.setattr(uc.os, 'listdir', denied)
+    assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((1, 0, 0, 0), (2, 0, 0, 0))) == 'replaced'
