@@ -207,7 +207,7 @@ def _sha256(path):
     return h.hexdigest()
 
 
-_COPY_RE = re.compile(r'^dv_updater\.(?!exe\.new$)[A-Za-z0-9_]+\.new$')   # mkstemp names only
+_COPY_RE = re.compile(r'^dv_updater\.[A-Za-z0-9_.]+\.new$')   # refresh temp copies (nothing else writes one)
 
 
 def _remove_stale_copies(folder, max_age=600):

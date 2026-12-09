@@ -990,19 +990,17 @@ class AutoUpdateGUI(QMainWindow):
         self._set_note_text(self.update_note_view, note)
         self.update_frame.show()
 
-    def on_update_clicked(self, _waited=0):
+    _UPDATE_WAIT_MS = 300        # re-check period while the updater refresh runs
+    _UPDATE_WAIT_MAX_MS = 30000  # then launch whatever updater is there
+
+    def on_update_clicked(self):
         """啟動 dv_updater.exe (下載/換裝/重啟由它負責), 隨即結束本程式讓它替換。
-        The start-up updater refresh comes first: while it runs, wait without blocking the window
-        (re-check every 300 ms, at most 30 s), so the refreshed updater is the one launched."""
-        if _updater_refresh is not None and _updater_refresh.is_alive() and _waited < 30000:
-            if not _waited:
-                self.update_label.setText('準備更新中 …')
-            QTimer.singleShot(300, lambda: self.on_update_clicked(_waited + 300))
+
+        The updater refresh comes first, never on the GUI thread: while the start-up refresh runs,
+        re-check every 300 ms (at most 30 s); when it failed, retry it once in the background and
+        wait the same way. The button is off meanwhile, so one click launches one updater."""
+        if self.__dict__.get('_update_pending'):
             return
-        if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK:
-            # the start-up refresh failed, timed out or never ran: the old updater has usually let go of
-            # its file by now, so try once more (a ~30 MB local copy)
-            refresh_updater_now(attempts=2, delay=0.5)
         info = self._update_info
         target = update_check.launcher_exe()
         if not info or not target:
@@ -1010,9 +1008,46 @@ class AutoUpdateGUI(QMainWindow):
                                 "此為開發模式或找不到可更新的執行檔 (需打包後執行)。")
             return
         updater = os.path.join(os.path.dirname(target), 'dv_updater.exe')
-        if not os.path.isfile(updater):
+        if not os.path.isfile(updater) and not update_check._is_packaged():
             QMessageBox.warning(self, "無法更新", f"找不到更新器:\n{updater}")
             return
+        self._update_pending = True
+        self._update_label_text = self.update_label.text()
+        self.update_button.setEnabled(False)
+        self.update_label.setText('準備更新中 …')
+        retried = [False]
+
+        def step(waited=0):
+            global _updater_refresh
+            if _updater_refresh is not None and _updater_refresh.is_alive():
+                if waited < self._UPDATE_WAIT_MAX_MS:
+                    QTimer.singleShot(self._UPDATE_WAIT_MS, self, lambda: step(waited + self._UPDATE_WAIT_MS))
+                    return
+                log.warning('update: updater refresh still running after %d s; launching the updater there',
+                            waited // 1000)
+            elif (update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK + ('missing',)
+                  and not retried[0]):
+                # the start-up refresh failed (its file was still locked): the old updater has usually
+                # let go by now; retry once, in the background
+                retried[0] = True
+                _updater_refresh = threading.Thread(target=refresh_updater_now,
+                                                    kwargs={'attempts': 2, 'delay': 0.5}, daemon=True)
+                _updater_refresh.start()
+                QTimer.singleShot(self._UPDATE_WAIT_MS, self, lambda: step(waited + self._UPDATE_WAIT_MS))
+                return
+            self._launch_updater(info, target, updater)
+
+        step()
+
+    def _update_abort(self, title, text):
+        self._update_pending = False
+        self.update_button.setEnabled(True)
+        self.update_label.setText(self.__dict__.get('_update_label_text', ''))
+        QMessageBox.warning(self, title, text)
+
+    def _launch_updater(self, info, target, updater):
+        if not os.path.isfile(updater):
+            return self._update_abort("無法更新", f"找不到更新器:\n{updater}")
         legacy_url = update_check.legacy_zip_url(info)   # only updaters from before 11-23 use it
         if rtnas.is_sftp_url(legacy_url):
             if update_check._is_packaged() and _updater_refresh_result not in _REFRESH_OK:
@@ -1034,8 +1069,7 @@ class AutoUpdateGUI(QMainWindow):
             subprocess.Popen(args, cwd=os.path.dirname(target), close_fds=True)
         except Exception as e:
             log.exception('failed to launch updater')
-            QMessageBox.warning(self, "無法更新", f"啟動更新器失敗:\n{e}")
-            return
+            return self._update_abort("無法更新", f"啟動更新器失敗:\n{e}")
         log.info('updater launched (target=%s); quitting for swap', target)
         self.app.quit()
 

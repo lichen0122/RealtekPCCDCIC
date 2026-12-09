@@ -120,90 +120,165 @@ def test_temp_copies_have_names_of_their_own_and_stale_ones_go(tmp_path, monkeyp
     assert seen and os.path.basename(seen[0]) not in ('dv_updater.exe.new', 'dv_updater.def.new')
 
 
-# -- DV_Utility: the update button launches the refreshed updater ------------------------------
+# -- DV_Utility: the update button launches the refreshed updater, once ----------------------
 
-def _gui(monkeypatch, tmp_path, info):
+class _Label:
+    def __init__(self, text='發現新版本 v20261210'):
+        self._t = text
+
+    def setText(self, t):
+        self._t = t
+
+    def text(self):
+        return self._t
+
+
+class _Button:
+    def __init__(self):
+        self.enabled = True
+
+    def setEnabled(self, v):
+        self.enabled = v
+
+
+class _Loop:
+    """Stands in for the Qt event loop: QTimer.singleShot queues, run() fires them in order."""
+    def __init__(self):
+        self.queue = []
+
+    def singleShot(self, ms, ctx, fn):
+        self.queue.append((ms, fn))
+
+    def run(self, until=lambda: False, limit=1000):
+        n = 0
+        while self.queue and n < limit and not until():
+            ms, fn = self.queue.pop(0)
+            time.sleep(ms / 1000 / 30)     # 30x faster than real
+            fn()
+            n += 1
+        return n
+
+
+def _gui(monkeypatch, tmp_path, info, packaged=False):
     import dv_utility
     exe = tmp_path / 'DV_Utility.exe'
     exe.write_bytes(b'APP')
     (tmp_path / 'dv_updater.exe').write_bytes(b'UPD')
     inst = dv_utility.AutoUpdateGUI.__new__(dv_utility.AutoUpdateGUI)
     inst._update_info = info
+    inst.update_label = _Label()
+    inst.update_button = _Button()
     quit_calls = []
     inst.app = type('A', (), {'quit': lambda self: quit_calls.append(1)})()
     monkeypatch.setattr(uc, 'launcher_exe', lambda: str(exe))
+    monkeypatch.setattr(uc, '_is_packaged', lambda: packaged)
     launched = []
     monkeypatch.setattr(dv_utility.subprocess, 'Popen', lambda args, **k: launched.append(args))
-    return dv_utility, inst, launched, quit_calls
+    loop = _Loop()
+    monkeypatch.setattr(dv_utility, 'QTimer', loop)
+    monkeypatch.setattr(dv_utility, '_updater_refresh', None)
+    monkeypatch.setattr(dv_utility, '_updater_refresh_result', 'current')
+    return dv_utility, inst, launched, quit_calls, loop
 
 
 def _arg(args, name):
     return args[args.index(name) + 1]
 
 
+GCS = uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'
+
+
 def test_update_hands_old_updaters_the_gcs_zip(monkeypatch, tmp_path):
     info = {'version': 'v20261210', 'zip_url': 'sftp://rt-nas.realsil.com.cn/x/DV_Utility.zip', 'sha256': 'abc',
-            'gcs_zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'}
-    dvu, inst, launched, quit_calls = _gui(monkeypatch, tmp_path, info)
+            'gcs_zip_url': GCS}
+    dvu, inst, launched, quit_calls, _ = _gui(monkeypatch, tmp_path, info)
     inst.on_update_clicked()
-    assert _arg(launched[0], '--zip-url') == uc.GCS_ZIP_PREFIX + 'DV_Utility.zip'
+    assert _arg(launched[0], '--zip-url') == GCS
     assert _arg(launched[0], '--sha256') == 'abc' and quit_calls == [1]
 
 
-class _Label:
-    def __init__(self):
-        self.text = ''
-
-    def setText(self, t):
-        self.text = t
-
-
-def test_update_waits_for_the_refresh_without_blocking(monkeypatch, tmp_path):
-    info = {'version': 'v20261210', 'zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip', 'sha256': 'abc'}
-    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, info)
-    inst.update_label = _Label()
-    order, timers = [], []
-    t = threading.Thread(target=lambda: (time.sleep(0.3), order.append('refreshed')))
+def _running(seconds):
+    t = threading.Thread(target=time.sleep, args=(seconds,))
     t.start()
+    return t
+
+
+def test_update_waits_for_the_refresh_and_clicks_twice_launch_once(monkeypatch, tmp_path):
+    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
+    t = _running(0.3)
     monkeypatch.setattr(dvu, '_updater_refresh', t)
-    monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
-
-    class Timer:      # the Qt event loop: run each re-check after its delay
-        @staticmethod
-        def singleShot(ms, fn):
-            timers.append(ms)
-            time.sleep(ms / 1000)
-            fn()
-    monkeypatch.setattr(dvu, 'QTimer', Timer)
     inst.on_update_clicked()
-    assert order == ['refreshed', 'launched']
-    assert timers and all(ms == 300 for ms in timers)       # never one long blocking wait
-    assert inst.update_label.text == '準備更新中 …'
+    inst.on_update_clicked()                          # second click while waiting
+    assert launched == [] and not inst.update_button.enabled
+    assert inst.update_label.text() == '準備更新中 …'
+    loop.run(until=lambda: bool(launched))
+    t.join()
+    loop.run()
+    assert len(launched) == 1
 
 
-def test_failed_start_up_refresh_is_tried_again_before_launch(monkeypatch, tmp_path):
-    info = {'version': 'v20261210', 'zip_url': uc.GCS_ZIP_PREFIX + 'DV_Utility.zip', 'sha256': 'abc'}
-    dvu, inst, launched, _ = _gui(monkeypatch, tmp_path, info)
-    order = []
-    monkeypatch.setattr(uc, '_is_packaged', lambda: True)
-    monkeypatch.setattr(dvu, '_updater_refresh', None)
+def test_timeout_launches_without_a_second_refresh(monkeypatch, tmp_path):
+    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
+                                        packaged=True)
+    monkeypatch.setattr(dvu, '_updater_refresh_result', None)       # still running
+    t = _running(5)
+    monkeypatch.setattr(dvu, '_updater_refresh', t)
+    monkeypatch.setattr(inst, '_UPDATE_WAIT_MAX_MS', 900, raising=False)
+    started = []
+    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: started.append(k))
+    inst.on_update_clicked()
+    loop.run()
+    assert len(launched) == 1 and started == []                     # no retry beside the running one
+
+
+def test_failed_refresh_is_retried_in_the_background_before_launch(monkeypatch, tmp_path):
+    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
+                                        packaged=True)
     monkeypatch.setattr(dvu, '_updater_refresh_result', 'failed')
-    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: order.append(('refresh', k)) or 'replaced')
+    order = []
+
+    def retry(**k):
+        order.append(('retry', k, threading.current_thread() is not threading.main_thread()))
+        dvu._updater_refresh_result = 'replaced'
+    monkeypatch.setattr(dvu, 'refresh_updater_now', retry)
     monkeypatch.setattr(dvu.subprocess, 'Popen', lambda args, **k: order.append('launched'))
     inst.on_update_clicked()
-    assert order[0][0] == 'refresh' and order[1] == 'launched'
+    loop.run(until=lambda: 'launched' in order)
+    assert order[0][0] == 'retry' and order[0][2] is True and order[-1] == 'launched'
 
 
-def test_stale_copy_cleanup_runs_even_when_current_and_spares_other_names(tmp_path):
+def test_missing_bundled_updater_is_not_retried(monkeypatch, tmp_path):
+    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'},
+                                        packaged=True)
+    monkeypatch.setattr(dvu, '_updater_refresh_result', 'missing')
+    monkeypatch.setattr(dvu, 'refresh_updater_now', lambda **k: pytest.fail('no retry for missing'))
+    inst.on_update_clicked()
+    assert len(launched) == 1
+
+
+def test_failed_launch_restores_the_banner(monkeypatch, tmp_path):
+    dvu, inst, launched, _, loop = _gui(monkeypatch, tmp_path, {'version': 'v1', 'zip_url': GCS, 'sha256': 'a'})
+    boxes = []
+    monkeypatch.setattr(dvu.QMessageBox, 'warning', lambda *a: boxes.append(a))
+
+    def boom(args, **k):
+        raise OSError('blocked')
+    monkeypatch.setattr(dvu.subprocess, 'Popen', boom)
+    inst.on_update_clicked()
+    assert boxes and inst.update_button.enabled and inst.update_label.text() == '發現新版本 v20261210'
+    assert inst._update_pending is False
+
+
+def test_stale_copy_cleanup_runs_even_when_current(tmp_path):
     exe, b = _setup(tmp_path)
     old = time.time() - 3600
-    mine = exe.parent / 'dv_updater.k3j_9x.new'
-    other = exe.parent / 'dv_updater.exe.new'        # the fixed name an older build might use
-    for f in (mine, other):
+    copies = [exe.parent / 'dv_updater.k3j_9x.new', exe.parent / 'dv_updater.exe.new']
+    for f in copies:
         f.write_bytes(b'x')
         os.utime(f, (old, old))
+    keep = exe.parent / 'dv_updater.exe'
     assert uc.refresh_updater(str(b), exe=str(exe), version_of=_versions((3, 0, 0, 0), (2, 0, 0, 0))) == 'current'
-    assert not mine.exists() and other.exists()
+    assert not any(f.exists() for f in copies) and keep.exists()
 
 
 def test_unlistable_folder_still_returns_an_answer(tmp_path, monkeypatch):
