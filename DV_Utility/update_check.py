@@ -87,6 +87,8 @@ def fetch_manifest(store=None, fetch=None, get=None, on_fallback=None):
         if is_newer(gcs.get('version', ''), nas.get('version', '')):
             gcs['nas_fallback'] = nas
             return gcs
+        if gcs.get('version') == nas.get('version') and gcs.get('sha256') == nas.get('sha256'):
+            nas['gcs_zip_url'] = gcs['zip_url']     # same zip over https, see legacy_zip_url()
         return nas
     try:
         return fetch_gcs_manifest(get=get)
@@ -153,6 +155,40 @@ def launcher_exe():
         return None
     path = os.path.realpath(os.path.abspath(argv0))
     return path if path.lower().endswith('.exe') else None
+
+
+def legacy_zip_url(info):
+    """The --zip-url to hand dv_updater.exe. A current updater ignores it and reads the manifest
+    itself, but an updater from before 2026-11-23 downloads exactly this URL over https and fails
+    on sftp:// ("No connection adapters"). Such an updater is never replaced by an update that
+    only swaps DV_Utility.exe, so it would fail on every update: give it the GCS copy of the same
+    zip (same version and sha256) whenever the release came from the RT NAS."""
+    url = info.get('zip_url', '')
+    if rtnas.is_sftp_url(url) and info.get('gcs_zip_url'):
+        return info['gcs_zip_url']
+    return url
+
+
+UPDATER_NAME = 'dv_updater.exe'
+STAGED_UPDATER_NAME = 'dv_updater.update.new'
+
+
+def install_staged_updater(exe=None):
+    """Put the dv_updater.exe that the last update staged (dv_updater.update.new, written by
+    dv_updater from the release zip) in place. Called at start-up: the updater has exited by
+    then, so its file is free. Best effort; returns True when an updater was replaced."""
+    exe = exe or launcher_exe()
+    if not exe:
+        return False
+    folder = os.path.dirname(exe)
+    staged = os.path.join(folder, STAGED_UPDATER_NAME)
+    if not os.path.isfile(staged):
+        return False
+    try:
+        os.replace(staged, os.path.join(folder, UPDATER_NAME))
+        return True
+    except OSError:
+        return False        # still locked: try again at the next start
 
 
 def cleanup_stale_backup():

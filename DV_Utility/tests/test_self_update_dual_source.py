@@ -274,3 +274,32 @@ def test_run_update_gcs_pick_failing_installs_the_nas_release(tmp_path):
     assert v == 'v20261201' and target.read_bytes() == b'NEW-EXE'
     assert urls == [GCS_ZIP, NAS_ZIP]
     assert any('改從公司 RT NAS' in s for s in statuses)
+
+
+# -- --zip-url for updaters from before 11-23 (https only) ------------------------------------
+
+def test_nas_pick_carries_the_same_zip_on_gcs(monkeypatch):
+    raw = _signed_nas(monkeypatch)
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=lambda *a, **k: _Resp(_gcs_manifest()))
+    assert info['source'] == 'NAS' and info['gcs_zip_url'] == GCS_ZIP
+    assert uc.legacy_zip_url(info) == GCS_ZIP
+
+
+@pytest.mark.parametrize('get', [lambda *a, **k: _Resp(_gcs_manifest(sha256='other')),
+                                 lambda *a, **k: _Resp(_gcs_manifest(version='v20261130')),
+                                 _gcs_down])
+def test_no_gcs_url_unless_the_gcs_zip_is_the_same(monkeypatch, get):
+    raw = _signed_nas(monkeypatch)
+    info = uc.fetch_manifest(fetch=lambda u, store=None: raw, get=get)
+    assert 'gcs_zip_url' not in info
+    assert uc.legacy_zip_url(info) == NAS_ZIP      # nothing better to give; a current updater ignores it
+
+
+def test_legacy_zip_url_keeps_a_gcs_pick():
+    assert uc.legacy_zip_url(_gcs_manifest()) == GCS_ZIP
+
+
+def test_app_hands_the_legacy_url_to_the_updater():
+    src = open(uc.__file__.replace('update_check.py', 'dv_utility.py'), encoding='utf-8').read()
+    assert "'--zip-url', update_check.legacy_zip_url(info)" in src
+    assert 'update_check.install_staged_updater()' in src

@@ -178,3 +178,52 @@ def test_download_zip_uses_saved_login_and_checks_sha(tmp_path, monkeypatch):
 ])
 def test_failure_message(exc, words):
     assert words in dv_updater.failure_message(exc)
+
+
+# -- the updater itself is refreshed (12-09: a 10-14 updater failed on every sftp:// release) -----
+
+def test_run_update_stages_the_new_updater(tmp_path):
+    target = tmp_path / 'DV_Utility.exe'
+    target.write_bytes(b'OLD')
+    (tmp_path / 'dv_updater.exe').write_bytes(b'OLD-UPD')
+    info = {'version': 'v20261201', 'zip_url': 'sftp://h/x.zip', 'sha256': 'abc'}
+    dv_updater.run_update(str(target), lambda t: None, lambda d, t: None,
+                          fetch_manifest=lambda **k: info,
+                          download=lambda i, dest, progress_cb=None: _zip_with_exe(dest))
+    assert (tmp_path / 'dv_updater.update.new').read_bytes() == b'UPD'
+    assert (tmp_path / 'dv_updater.exe').read_bytes() == b'OLD-UPD'     # never rewrites itself
+
+
+def test_failed_swap_leaves_no_staged_updater(tmp_path, monkeypatch):
+    target = tmp_path / 'DV_Utility.exe'
+    target.write_bytes(b'OLD')
+    info = {'version': 'v20261201', 'zip_url': 'sftp://h/x.zip', 'sha256': 'abc'}
+
+    def locked(*a, **k):
+        raise PermissionError('in use')
+    monkeypatch.setattr(dv_updater, 'swap_with_backup', locked)
+    with pytest.raises(PermissionError):
+        dv_updater.run_update(str(target), lambda t: None, lambda d, t: None,
+                              fetch_manifest=lambda **k: info,
+                              download=lambda i, dest, progress_cb=None: _zip_with_exe(dest))
+    assert not (tmp_path / 'dv_updater.update.new').exists()
+
+
+def test_stage_updater_without_one_in_the_zip(tmp_path):
+    import zipfile
+    z = tmp_path / 'r.zip'
+    with zipfile.ZipFile(z, 'w') as f:
+        f.writestr('DV_Utility.exe', b'X')
+    assert dv_updater.stage_updater(str(z), str(tmp_path / 'DV_Utility.exe')) is False
+    assert not (tmp_path / 'dv_updater.update.new').exists()
+
+
+def test_install_staged_updater(tmp_path):
+    exe = tmp_path / 'DV_Utility.exe'
+    exe.write_bytes(b'APP')
+    (tmp_path / 'dv_updater.exe').write_bytes(b'OLD-UPD')
+    assert update_check.install_staged_updater(str(exe)) is False         # nothing staged
+    (tmp_path / 'dv_updater.update.new').write_bytes(b'NEW-UPD')
+    assert update_check.install_staged_updater(str(exe)) is True
+    assert (tmp_path / 'dv_updater.exe').read_bytes() == b'NEW-UPD'
+    assert not (tmp_path / 'dv_updater.update.new').exists()

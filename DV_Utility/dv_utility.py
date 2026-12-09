@@ -975,7 +975,7 @@ class AutoUpdateGUI(QMainWindow):
         args = [
             updater,
             '--version', info.get('version', ''),
-            '--zip-url', info.get('zip_url', ''),
+            '--zip-url', update_check.legacy_zip_url(info),   # only updaters from before 11-23 use it
             '--sha256', info.get('sha256', ''),
             '--target', target,
             '--parent-pid', str(os.getpid()),
@@ -1928,6 +1928,13 @@ if __name__ == "__main__":
         update_check.cleanup_stale_backup()
     except Exception:
         log.exception('cleanup_stale_backup failed (non-fatal)')
+
+    # 上次更新從 zip 帶來的新 dv_updater.exe (dv_updater.update.new): 更新器已退出, 換上它
+    try:
+        if update_check.install_staged_updater():
+            log.info('installed the updater staged by the last update')
+    except Exception:
+        log.exception('install_staged_updater failed (non-fatal)')
 
     # Windows 工作列圖示需要設定 AppUserModelID
     windll.shell32.SetCurrentProcessExplicitAppUserModelID('Realtek.PCDV.DVUtility')
