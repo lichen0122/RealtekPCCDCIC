@@ -28,3 +28,6 @@ ctc_sign/hsm.config.yaml
 # build-time runtime data (generated)
 _runtime_blob.py
 DV_Utility/rt_support.py
+
+# DV_Utility moved to its own repo (2026-12-11)
+/dv_util_resource/

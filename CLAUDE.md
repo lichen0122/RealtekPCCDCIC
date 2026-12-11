@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+## Moved
+
+- DV_Utility (`DV_Utility/`, `dv_util_resource/`) moved to its own private repo `lichen0122/dv-utility` on 2026-12-11; this repo no longer carries it.
+
 ## Build & Run
 
 - Python 3.12+
