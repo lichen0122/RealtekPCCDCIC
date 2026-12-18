@@ -285,13 +285,5 @@
         "Coverage",
         "UVM_ENV",
         "Verification"
-    ],
-    "NPU_ecore_RLE1136": [
-        "UVM_ENV",
-        "CMODEL",
-        "Register",
-        "Coverage",
-        "IP Verification",
-        "Sys. Verification"
     ]
 }
