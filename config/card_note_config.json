@@ -285,5 +285,13 @@
         "Coverage",
         "UVM_ENV",
         "Verification"
-    ]
+    ],
+    "RTS5883_RLE1519": [
+        "UVM_ENV",
+        "CMODEL",
+        "Register",
+        "Coverage",
+        "IP Verification",
+        "Sys. Verification"
+    ],
 }
